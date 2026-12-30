@@ -1,5 +1,6 @@
 import {
   OverwriteTypes,
+  snowflakeToTimestamp,
   type Channel,
   type CreateGuildChannel,
   type Member,
@@ -7,18 +8,22 @@ import {
   type ModifyChannel,
   type PermissionStrings,
   type Role,
-  type User,
 } from "discordeno";
-import type { DiscordBot } from "../core/Discord.ts";
+import { runtimeStats, type DiscordBot } from "../core/Discord.ts";
 import { UserError } from "../commands/Errors.ts";
 import { BotProfile } from "./BotProfile.ts";
-type Target = User | string | bigint;
-const idOf = (target: Target): bigint =>
-  typeof target === "object"
-    ? target.id
-    : typeof target === "bigint"
-      ? target
-      : BigInt(target.replace(/\D/g, ""));
+import { can, getMemberPermissions, rolePermissions } from "./Permissions.ts";
+
+type Target = { id: bigint } | string | bigint;
+type CleanKind = "bots" | "links" | "images" | "embeds" | "files";
+
+const messagePage = 100;
+const bulkDeleteAge = 14 * 86_400_000 - 60_000;
+
+function idOf(target: Target): bigint {
+  if (typeof target === "object") return target.id;
+  return BigInt(String(target).replace(/\D/g, ""));
+}
 
 export class Server {
   public readonly roles: Roles;
@@ -54,9 +59,7 @@ export class Roles {
     return this.bot.helpers.addRole(
       this.guildId,
       idOf(target),
-      typeof role === "object"
-        ? role.id
-        : BigInt(String(role).replace(/\D/g, "")),
+      idOf(role),
       reason,
     );
   }
@@ -68,9 +71,7 @@ export class Roles {
     return this.bot.helpers.removeRole(
       this.guildId,
       idOf(target),
-      typeof role === "object"
-        ? role.id
-        : BigInt(String(role).replace(/\D/g, "")),
+      idOf(role),
       reason,
     );
   }
@@ -158,25 +159,17 @@ export class Channels {
   public delete(channel: Channel, reason?: string): Promise<void> {
     return this.bot.helpers.deleteChannel(channel.id, reason);
   }
-  public lock(channel: Channel, reason?: string): Promise<void> {
-    return this.overwrite(channel, ["SEND_MESSAGES"], [], reason);
+  public lock(channel: Target, reason?: string): Promise<void> {
+    return this.#deny(channel, "SEND_MESSAGES", true, reason);
   }
-  public unlock(channel: Channel, reason?: string): Promise<void> {
-    return this.bot.helpers.deleteChannelPermissionOverride(
-      channel.id,
-      this.guildId,
-      reason,
-    );
+  public unlock(channel: Target, reason?: string): Promise<void> {
+    return this.#deny(channel, "SEND_MESSAGES", false, reason);
   }
-  public hide(channel: Channel, reason?: string): Promise<void> {
-    return this.overwrite(channel, ["VIEW_CHANNEL"], [], reason);
+  public hide(channel: Target, reason?: string): Promise<void> {
+    return this.#deny(channel, "VIEW_CHANNEL", true, reason);
   }
-  public show(channel: Channel, reason?: string): Promise<void> {
-    return this.bot.helpers.deleteChannelPermissionOverride(
-      channel.id,
-      this.guildId,
-      reason,
-    );
+  public show(channel: Target, reason?: string): Promise<void> {
+    return this.#deny(channel, "VIEW_CHANNEL", false, reason);
   }
   public async slowmode(
     channel: Channel,
@@ -189,35 +182,35 @@ export class Channels {
       reason,
     );
   }
-  public async purge(
+  public purge(
     channel: Channel,
     count = 100,
     userID?: string,
     reason?: string,
   ): Promise<number> {
-    const messages = await this.bot.helpers.getMessages(channel.id, {
-      limit: Math.min(count, 100),
-    });
-    const selected = messages.filter(
-      (message) => !userID || message.author.id === BigInt(userID),
+    const author = userID ? BigInt(userID) : undefined;
+    return this.#sweep(
+      channel,
+      count,
+      (message) => !author || message.author.id === author,
+      reason,
     );
-    if (selected.length > 1)
-      await this.bot.helpers.deleteMessages(
-        channel.id,
-        selected.map((message) => message.id),
-        reason,
-      );
-    else if (selected[0])
-      await this.bot.helpers.deleteMessage(channel.id, selected[0].id, reason);
-    return selected.length;
   }
   public async nuke(channel: Channel, reason?: string): Promise<Channel> {
+    const current = await this.bot.helpers.getChannel(channel.id);
     const replacement = await this.bot.helpers.createChannel(
       this.guildId,
       {
-        name: channel.name ?? "channel",
-        type: channel.type,
-        parentId: channel.parentId,
+        name: current.name ?? "channel",
+        type: current.type,
+        topic: current.topic,
+        bitrate: current.bitrate,
+        userLimit: current.userLimit,
+        rateLimitPerUser: current.rateLimitPerUser,
+        position: current.position,
+        permissionOverwrites: current.permissionOverwrites,
+        parentId: current.parentId,
+        nsfw: current.nsfw,
       },
       reason,
     );
@@ -226,11 +219,11 @@ export class Channels {
   }
   public clean(
     channel: Channel,
-    kind: "bots" | "links" | "images" | "embeds" | "files",
+    kind: CleanKind,
     count = 100,
     reason?: string,
   ): Promise<number> {
-    return this.cleanMatching(channel, kind, count, reason);
+    return this.#sweep(channel, count, cleaners[kind], reason);
   }
   public lockAll(reason?: string): Promise<number> {
     return this.all((channel) => this.lock(channel, reason));
@@ -244,55 +237,84 @@ export class Channels {
   public showAll(reason?: string): Promise<number> {
     return this.all((channel) => this.show(channel, reason));
   }
-  private async cleanMatching(
-    channel: Channel,
-    kind: "bots" | "links" | "images" | "embeds" | "files",
-    count: number,
-    reason?: string,
-  ): Promise<number> {
-    const messages = await this.bot.helpers.getMessages(channel.id, {
-      limit: Math.min(Math.max(Math.floor(count), 1), 100),
-    });
-    const selected = messages.filter(
-      (message) =>
-        ({
-          bots: message.author.bot,
-          links: /https?:\/\/\S+/i.test(message.content),
-          images: (message.attachments ?? []).some((file) =>
-            file.contentType?.startsWith("image/"),
-          ),
-          embeds: Boolean(message.embeds?.length),
-          files: Boolean(message.attachments?.length),
-        })[kind],
-    );
-    if (selected.length > 1)
-      await this.bot.helpers.deleteMessages(
-        channel.id,
-        selected.map((message) => message.id),
-        reason,
-      );
-    else if (selected[0])
-      await this.bot.helpers.deleteMessage(channel.id, selected[0].id, reason);
-    return selected.length;
-  }
   private async all(run: (channel: Channel) => Promise<void>): Promise<number> {
     const channels = await this.bot.helpers.getChannels(this.guildId);
     await Promise.all(channels.map(run));
     return channels.length;
   }
-  private overwrite(
+  async #sweep(
     channel: Channel,
-    deny: PermissionStrings[],
-    allow: PermissionStrings[],
+    count: number,
+    matches: (message: Message) => boolean,
+    reason?: string,
+  ): Promise<number> {
+    let remaining = Math.max(Math.floor(count), 1);
+    let deleted = 0;
+    let before: bigint | undefined;
+    while (remaining > 0) {
+      const limit = Math.min(remaining, messagePage);
+      const messages = await this.bot.helpers.getMessages(channel.id, {
+        limit,
+        before,
+      });
+      const oldest = Date.now() - bulkDeleteAge;
+      const recent = messages.filter(
+        ({ id }) => snowflakeToTimestamp(id) > oldest,
+      );
+      const ids = recent.filter(matches).map(({ id }) => id);
+      if (ids.length > 1)
+        await this.bot.helpers.deleteMessages(channel.id, ids, reason);
+      else if (ids.length)
+        await this.bot.helpers.deleteMessage(channel.id, ids[0]!, reason);
+      deleted += ids.length;
+      if (recent.length < limit) break;
+      remaining -= limit;
+      before = messages.at(-1)!.id;
+    }
+    return deleted;
+  }
+  async #deny(
+    channel: Target,
+    permission: PermissionStrings,
+    denied: boolean,
     reason?: string,
   ): Promise<void> {
-    return this.bot.helpers.editChannelPermissionOverrides(
-      channel.id,
-      { id: this.guildId, type: OverwriteTypes.Role, deny, allow },
-      reason,
+    const { id, permissionOverwrites = [] } = await this.bot.helpers.getChannel(
+      idOf(channel),
     );
+    const current = permissionOverwrites.find(
+      (overwrite) => overwrite.id === this.guildId,
+    );
+    const without = (list: PermissionStrings[] = []): PermissionStrings[] =>
+      list.filter((name) => name !== permission);
+    const allow = denied ? without(current?.allow) : (current?.allow ?? []);
+    const deny = without(current?.deny);
+    if (denied) deny.push(permission);
+
+    if (allow.length || deny.length)
+      await this.bot.helpers.editChannelPermissionOverrides(
+        id,
+        { id: this.guildId, type: OverwriteTypes.Role, deny, allow },
+        reason,
+      );
+    else if (current)
+      await this.bot.helpers.deleteChannelPermissionOverride(
+        id,
+        this.guildId,
+        reason,
+      );
   }
 }
+const cleaners: Record<CleanKind, (message: Message) => boolean> = {
+  bots: (message) => Boolean(message.author.bot),
+  links: (message) => /https?:\/\/\S+/i.test(message.content),
+  images: (message) =>
+    (message.attachments ?? []).some((file) =>
+      file.contentType?.startsWith("image/"),
+    ),
+  embeds: (message) => Boolean(message.embeds?.length),
+  files: (message) => Boolean(message.attachments?.length),
+};
 export class Threads {
   public constructor(private readonly bot: DiscordBot) {}
   public create(
@@ -345,19 +367,27 @@ export class Threads {
 }
 export class Permissions {
   public constructor(
-    private readonly botClient?: DiscordBot,
-    private readonly guildId?: bigint,
+    private readonly client: DiscordBot,
+    private readonly guildId: bigint,
   ) {}
   public async bot(permission: PermissionStrings): Promise<boolean> {
-    if (!this.botClient || !this.guildId) return false;
-    const member = await this.botClient.helpers.getMember(
+    const permissions = await getMemberPermissions(
+      this.client,
       this.guildId,
-      this.botClient.id,
+      undefined,
+      this.client.id,
+      runtimeStats(this.client).guildObjects.get(this.guildId),
     );
-    return member.permissions?.has(permission) ?? false;
+    return permissions !== undefined && can(permissions, permission);
   }
   public member(member: Member, permission: PermissionStrings): boolean {
-    return member.permissions?.has(permission) ?? false;
+    const guild = runtimeStats(this.client).guildObjects.get(this.guildId);
+    if (guild?.ownerId === member.id) return true;
+    return can(
+      member.permissions?.bitfield ??
+        rolePermissions(member, guild?.roles, this.guildId),
+      permission,
+    );
   }
 }
 export class Settings {

@@ -9,16 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: denoland/setup-deno@v2
         with:
-          bun-version: latest
+          deno-version: v2.x
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: bun install --frozen-lockfile
-      - run: bun run format:check
-      - run: bun run check
-      - run: bun test
-      - run: bun run build
+          node-version: 22
+      - run: deno install --frozen
+      - run: deno task format:check
+      - run: deno task check
+      - run: deno task test
+      - run: deno task build
       - name: Verify Node.js import
         run: node -e "import('./dist/index.js')"

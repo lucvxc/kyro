@@ -9,18 +9,19 @@ const deviceNames: Record<DeviceStatus, string> = {
 };
 
 export function isDeviceStatus(value: unknown): value is DeviceStatus {
-  return typeof value === "string" && value in deviceNames;
+  return typeof value === "string" && Object.hasOwn(deviceNames, value);
 }
 
 export function status(device: DeviceStatus = "android"): void {
   selected = device;
 }
 
-export function deviceProperties():
-  { os: string; browser: string; device: string } | undefined {
-  if (!selected) return undefined;
-  const name = deviceNames[selected];
-  return { os: selected, browser: name, device: name };
+export function deviceProperties(
+  device = selected,
+): { os: string; browser: string; device: string } | undefined {
+  if (!device) return undefined;
+  const name = deviceNames[device];
+  return { os: device, browser: name, device: name };
 }
 
 export type PresenceStatus = "online" | "idle" | "dnd" | "offline";
@@ -29,11 +30,8 @@ export type ActivityType =
 
 export interface PresenceActivity {
   type: ActivityType;
-  /** The activity text. Required for playing/streaming/listening/watching/competing. */
   name?: string;
-  /** The text shown for a custom status. */
   state?: string;
-  /** The stream url for a streaming activity. */
   url?: string;
 }
 
@@ -42,7 +40,10 @@ export interface PresenceInput {
   activity?: PresenceActivity;
 }
 
-export type PresenceConfig = PresenceInput;
+export interface PresenceConfig {
+  status?: PresenceStatus | DeviceStatus;
+  activity?: PresenceActivity;
+}
 
 const activityNumbers: Record<Exclude<ActivityType, "custom">, number> = {
   playing: 0,
@@ -64,23 +65,15 @@ export function presence(input: PresenceInput): {
   status: PresenceStatus;
   activities: unknown[];
 } {
-  const { status: presenceStatus = "online", activity } = input;
-  const activities = activity
-    ? activity.type === "custom"
-      ? [
-          {
-            type: 4,
-            name: activity.state ?? "Custom Status",
-            ...(activity.state ? { state: activity.state } : {}),
-          },
-        ]
-      : [
-          {
-            type: activityNumbers[activity.type],
-            name: activity.name ?? activity.state ?? "",
-            ...(activity.url ? { url: activity.url } : {}),
-          },
-        ]
-    : [];
-  return { status: presenceStatus, activities };
+  return {
+    status: input.status ?? "online",
+    activities: input.activity ? [payload(input.activity)] : [],
+  };
+}
+
+function payload({ type, name, state, url }: PresenceActivity): object {
+  const extra = { ...(state ? { state } : {}), ...(url ? { url } : {}) };
+  return type === "custom"
+    ? { type: 4, name: state ?? "Custom Status", ...extra }
+    : { type: activityNumbers[type], name: name ?? state ?? "", ...extra };
 }

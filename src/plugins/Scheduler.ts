@@ -1,5 +1,8 @@
+import { log } from "../core/Log.ts";
 import type { Kyro } from "../Kyro.ts";
 import { plugin, type Plugin } from "./Plugin.ts";
+
+const maxInterval = 2_147_483_647;
 
 export interface ScheduledTask {
   name: string;
@@ -9,40 +12,47 @@ export interface ScheduledTask {
 }
 
 export function scheduler(...tasks: ScheduledTask[]): Plugin {
-  const timers = new Map<string, ReturnType<typeof setInterval>>();
-  const active = new Set<Promise<unknown>>();
+  const timers: ReturnType<typeof setInterval>[] = [];
+  const active = new Map<string, Promise<void>>();
   let controller = new AbortController();
+
+  const execute = (task: ScheduledTask, kyro: Kyro): void => {
+    if (active.has(task.name)) return;
+    const work = (async () => task.run(kyro, controller.signal))()
+      .catch((error) =>
+        log.error(`Scheduled task "${task.name}" failed.`, error),
+      )
+      .finally(() => active.delete(task.name));
+    active.set(task.name, work);
+  };
+
   return plugin({
     name: "scheduler",
     setup(kyro) {
+      checkTasks(tasks);
       controller = new AbortController();
       for (const task of tasks) {
-        if (
-          !task.name.trim() ||
-          !Number.isFinite(task.every) ||
-          task.every <= 0
-        )
-          throw new TypeError(
-            "Scheduled tasks need a name and positive interval.",
-          );
-        if (timers.has(task.name))
-          throw new Error(`Scheduled task "${task.name}" is duplicated.`);
-        const execute = () => {
-          const work = Promise.resolve(task.run(kyro, controller.signal))
-            .catch((error) => kyro.client.logger.error(error))
-            .finally(() => active.delete(work));
-          active.add(work);
-          return work;
-        };
-        timers.set(task.name, setInterval(execute, task.every));
-        if (task.immediate) void execute();
+        timers.push(setInterval(execute, task.every, task, kyro));
+        if (task.immediate) execute(task, kyro);
       }
     },
     async stop() {
       controller.abort();
-      for (const timer of timers.values()) clearInterval(timer);
-      timers.clear();
-      await Promise.allSettled([...active]);
+      for (const timer of timers.splice(0)) clearInterval(timer);
+      await Promise.all(active.values());
     },
   });
+}
+
+function checkTasks(tasks: readonly ScheduledTask[]): void {
+  const names = new Set<string>();
+  for (const { name, every } of tasks) {
+    if (!name.trim() || !(every > 0) || every > maxInterval)
+      throw new TypeError(
+        "Scheduled tasks need a name and an interval between 1ms and 24 days.",
+      );
+    if (names.has(name))
+      throw new Error(`Scheduled task "${name}" is duplicated.`);
+    names.add(name);
+  }
 }

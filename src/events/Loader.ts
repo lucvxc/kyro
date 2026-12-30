@@ -1,17 +1,20 @@
 import { resolve } from "node:path";
 import type { DiscordEvent, DiscordRuntime } from "../core/Discord.ts";
 
-import { moduleUrl, scan } from "../core/Files.ts";
-import { log } from "../core/Log.ts";
+import { readModules } from "../core/Files.ts";
 import type { Kyro } from "../Kyro.ts";
 import type { WorkTracker } from "../core/Work.ts";
-import { FrameworkError, type FrameworkErrorHandler } from "../core/Errors.ts";
+import {
+  FrameworkError,
+  report,
+  type FrameworkErrorHandler,
+} from "../core/Errors.ts";
 import {
   noInstrumentation,
   type Instrumentation,
 } from "../core/Instrumentation.ts";
 
-interface LoadedEvt {
+export interface LoadedEvt {
   name: DiscordEvent;
   once?: boolean;
   priority?: number;
@@ -25,158 +28,131 @@ interface Listener {
   run(...args: unknown[]): void;
 }
 
+export interface EventLoaderOptions {
+  runtime: DiscordRuntime;
+  directory: string;
+  kyro: Kyro;
+  work: WorkTracker;
+  onError?: FrameworkErrorHandler;
+  instrumentation?: Instrumentation;
+}
+
 export class Loader {
-  readonly #runtime: DiscordRuntime;
-  readonly #bot: Kyro | undefined;
+  readonly #options: EventLoaderOptions;
   readonly #directory: string;
   readonly #listeners: Listener[] = [];
   #loaded = false;
-  #loads = 0;
-  readonly #work?: WorkTracker;
-  readonly #onError?: FrameworkErrorHandler;
-  readonly #instrumentation: Instrumentation;
+
+  public constructor(options: EventLoaderOptions) {
+    this.#options = options;
+    this.#directory = resolve(options.directory);
+  }
+
   public get size(): number {
     return this.#listeners.length;
   }
 
-  public constructor(
-    runtime: DiscordRuntime,
-    directory: string,
-    bot?: Kyro,
-    options: {
-      work?: WorkTracker;
-      onError?: FrameworkErrorHandler;
-      instrumentation?: Instrumentation;
-    } = {},
-  ) {
-    this.#runtime = runtime;
-    this.#bot = bot;
-    this.#directory = resolve(directory);
-    this.#work = options.work;
-    this.#onError = options.onError;
-    this.#instrumentation = options.instrumentation ?? noInstrumentation;
+  public async load(): Promise<void> {
+    if (!this.#loaded) this.use(await this.read());
   }
 
-  public async load(): Promise<void> {
-    if (this.#loaded) return;
-
-    const events: LoadedEvt[] = [];
-
-    for (const file of await scan(this.#directory)) {
-      const module = (await import(moduleUrl(file, this.#loads > 0))) as {
-        default?: unknown;
-      };
-
-      const loaded = Array.isArray(module.default)
-        ? module.default
-        : [module.default];
-      if (!loaded.length)
+  public async read(fresh = false): Promise<LoadedEvt[]> {
+    const modules = await readModules(this.#directory, fresh);
+    return modules.flatMap(({ file, values }) => {
+      if (!values.length || !values.every(isEvt))
         throw new TypeError(
-          `Event file "${file}" cannot export an empty array.`,
+          `Event file "${file}" must export an event or event array.`,
         );
-      for (const event of loaded) {
-        if (!isEvt(event))
-          throw new TypeError(
-            `Event file "${file}" must export an event or event array.`,
-          );
-        events.push(event);
-      }
-    }
+      return values;
+    });
+  }
 
-    events.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
-    for (const event of events) this.#listen(event);
-
+  public use(events: readonly LoadedEvt[]): void {
+    this.unload();
+    const ordered = events.toSorted(
+      (a, b) => (b.priority ?? 0) - (a.priority ?? 0),
+    );
+    for (const event of ordered) this.#listen(event);
     this.#loaded = true;
-    this.#loads += 1;
   }
 
   public unload(): void {
-    for (const event of this.#listeners) {
-      this.#runtime.off(event.name, event.run as never);
-    }
-
+    for (const { name, run } of this.#listeners)
+      this.#options.runtime.off(name, run as never);
     this.#listeners.length = 0;
     this.#loaded = false;
   }
 
   #listen(event: LoadedEvt): void {
-    let checking = false;
+    const { runtime, work } = this.#options;
+    let busy = false;
     let done = false;
 
     const run = (...args: unknown[]): void => {
-      if (done || (event.once && checking)) return;
-      if (event.once) checking = true;
-
-      const execute = async () => {
-        const span = this.#instrumentation.start("kyro.event", {
-          event: String(event.name),
-        });
-        let failure: unknown;
-        try {
-          if (event.when && !(await event.when(...args))) return;
-
-          if (event.once) {
-            done = true;
-            this.#runtime.off(event.name, run as never);
-          }
-
-          await event.run(...args, ...(this.#bot ? [this.#bot] : []));
-        } catch (error) {
-          failure = error;
-          await this.#error(event, error, args);
-        } finally {
-          checking = false;
-          span.end(failure);
-        }
+      if (done || (event.once && busy) || !work.accepting) return;
+      busy = true;
+      const finish = (): void => {
+        done = true;
+        runtime.off(event.name, run as never);
       };
-      if (this.#work) void this.#work.run(execute).catch(() => undefined);
-      else void execute();
+      void work
+        .run(() =>
+          this.#run(event, args, finish).catch((error) =>
+            this.#handleError(event, error, args),
+          ),
+        )
+        .finally(() => (busy = false));
     };
 
-    this.#runtime.on(event.name, run as never);
+    runtime.on(event.name, run as never);
     this.#listeners.push({ name: event.name, run });
   }
 
-  async #error(
+  async #run(
     event: LoadedEvt,
-    error: unknown,
+    args: unknown[],
+    finish: () => void,
+  ): Promise<void> {
+    const { instrumentation = noInstrumentation, kyro } = this.#options;
+    const span = instrumentation.start("kyro.event", { event: event.name });
+    let failure: unknown;
+    try {
+      if (event.when && !(await event.when(...args))) return;
+      if (event.once) finish();
+      await event.run(...args, kyro);
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      span.end(failure);
+    }
+  }
+
+  async #handleError(
+    event: LoadedEvt,
+    cause: unknown,
     args: unknown[],
   ): Promise<void> {
-    if (!event.error) {
-      const wrapped = new FrameworkError({
-        phase: "event",
-        route: String(event.name),
-        cause: error,
-      });
-      if (this.#onError)
-        await Promise.resolve(this.#onError(wrapped)).catch(() => undefined);
-      else log.error(wrapped.message, error);
-      return;
+    if (event.error) {
+      try {
+        return await event.error(cause, ...args);
+      } catch (error) {
+        cause = error;
+      }
     }
-
-    try {
-      await event.error(error, ...args);
-    } catch (handlerError) {
-      log.error(
-        `Error handler for "${String(event.name)}" failed.`,
-        handlerError,
-      );
-    }
+    await report(
+      new FrameworkError({ phase: "event", route: event.name, cause }),
+      this.#options.onError,
+    );
   }
 }
 
 function isEvt(value: unknown): value is LoadedEvt {
   if (typeof value !== "object" || value === null) return false;
-  if (!("name" in value) || typeof value.name !== "string") return false;
-  if (!("run" in value) || typeof value.run !== "function") return false;
-
-  if (
-    "priority" in value &&
-    value.priority !== undefined &&
-    (typeof value.priority !== "number" || !Number.isFinite(value.priority))
-  ) {
-    return false;
-  }
-
-  return true;
+  const { name, run, priority = 0 } = value as Partial<LoadedEvt>;
+  return (
+    typeof name === "string" &&
+    typeof run === "function" &&
+    Number.isFinite(priority)
+  );
 }

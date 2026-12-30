@@ -1,56 +1,69 @@
-import type {
-  CreateGatewayManagerOptions,
-  CreateRestManagerOptions,
+import {
   GatewayIntents,
+  type CreateGatewayManagerOptions,
+  type CreateRestManagerOptions,
 } from "discordeno";
+import { addBuiltins, type BuiltinCommand } from "./commands/Builtins.ts";
+import type { Cmd } from "./commands/Cmd.ts";
+import { Guard, type PermissionResolver } from "./commands/Guard.ts";
+import { Loader as CmdLoader } from "./commands/Loader.ts";
+import type { Middleware } from "./commands/Middleware.ts";
+import {
+  Registrar,
+  type SyncDiff,
+  type SyncLock,
+} from "./commands/Registrar.ts";
+import { Registry } from "./commands/Registry.ts";
+import {
+  Router,
+  type AutoDefer,
+  type CommandReplies,
+  type ErrorHandler,
+} from "./commands/Router.ts";
+import type { AliasLookup, PrefixResolver } from "./commands/RouterTypes.ts";
+import type { ComponentMiddleware } from "./components/Cmp.ts";
+import { Loader as CmpLoader } from "./components/Loader.ts";
+import { Router as CmpRouter } from "./components/Router.ts";
+import { validateConfig } from "./core/Config.ts";
+import { Connection } from "./core/Connection.ts";
 import {
   DiscordRuntime,
   runtimeStats,
   type DiscordBot,
 } from "./core/Discord.ts";
-
-import type { Cmd } from "./commands/Cmd.ts";
-import { Guard, type PermissionResolver } from "./commands/Guard.ts";
-import { Loader as CmdLoader } from "./commands/Loader.ts";
-import { Registrar } from "./commands/Registrar.ts";
-import { Registry } from "./commands/Registry.ts";
 import {
-  Router,
-  type CommandReplies,
-  type ErrorHandler,
-} from "./commands/Router.ts";
-import { Connection } from "./core/Connection.ts";
-import { Loader as EvtLoader } from "./events/Loader.ts";
-import { Loader as CmpLoader } from "./components/Loader.ts";
-import { Router as CmpRouter } from "./components/Router.ts";
-import { log } from "./core/Log.ts";
-import type { DrizzleDB } from "./db/Drizzle.ts";
-import { Loader as PluginLoader } from "./plugins/Loader.ts";
-import type { Plugin } from "./plugins/Plugin.ts";
-import type { Middleware } from "./commands/Middleware.ts";
-import type { AliasLookup, PrefixResolver } from "./commands/RouterTypes.ts";
-import { addBuiltins, type BuiltinCommand } from "./commands/Builtins.ts";
+  FrameworkError,
+  report,
+  type FrameworkErrorDetails,
+  type FrameworkErrorHandler,
+} from "./core/Errors.ts";
+import type { HealthSnapshot } from "./core/Health.ts";
+import type { Instrumentation } from "./core/Instrumentation.ts";
+import { log, setLogger } from "./core/Log.ts";
+import type { Logger } from "./core/Logger.ts";
+import type { RateLimitPolicy } from "./core/RateLimit.ts";
+import { Services, type ServiceToken } from "./core/Services.ts";
 import {
   deviceProperties,
   isDeviceStatus,
   presence,
-  status,
   type PresenceConfig,
   type PresenceInput,
 } from "./core/Status.ts";
-import { musicFor, type Music } from "./plugins/music/index.ts";
-import { Services, type ServiceToken } from "./core/Services.ts";
-import type { Logger } from "./core/Logger.ts";
-import { setLogger } from "./core/Log.ts";
-import { FrameworkError, type FrameworkErrorHandler } from "./core/Errors.ts";
+import { version } from "./core/Version.ts";
 import { WorkTracker } from "./core/Work.ts";
-import type { RateLimitPolicy } from "./core/RateLimit.ts";
-import type { ComponentMiddleware } from "./components/Cmp.ts";
-import { validateConfig } from "./core/Config.ts";
-import type { HealthSnapshot } from "./core/Health.ts";
-import type { SyncDiff, SyncLock } from "./commands/Registrar.ts";
+import type { DrizzleDB } from "./db/Drizzle.ts";
+import { Loader as EvtLoader } from "./events/Loader.ts";
+import { Loader as PluginLoader } from "./plugins/Loader.ts";
+import { musicFor, type Music } from "./plugins/music/index.ts";
+import type { Plugin } from "./plugins/Plugin.ts";
 import type { MessagePolicy } from "./ui/Message.ts";
-import type { Instrumentation } from "./core/Instrumentation.ts";
+
+type Hook = (kyro: Kyro) => void | Promise<void>;
+
+const messageIntents =
+  GatewayIntents.GuildMessages | GatewayIntents.MessageContent;
+const signals = ["SIGINT", "SIGTERM"] as const;
 
 export interface LifecycleHooks {
   beforeLoad?(kyro: Kyro): void | Promise<void>;
@@ -82,7 +95,6 @@ export interface KyroConfig {
   guilds?: readonly string[];
   sync?: "global" | "guild" | "none";
   builtins?: readonly BuiltinCommand[];
-  /** @deprecated Use `builtins: ["help"]` instead. */
   help?: boolean;
   plugins?: (string | Plugin)[];
   middleware?: Middleware[];
@@ -92,12 +104,6 @@ export interface KyroConfig {
 export interface Options extends Partial<ClientConfig>, KyroConfig {
   client?: ClientConfig;
   config?: KyroConfig;
-  commands?: string;
-  events?: string;
-  components?: string;
-  cooldown?: number;
-  prefix?: string | PrefixResolver;
-  getAlias?: AliasLookup;
   onError?: ErrorHandler;
   replies?: CommandReplies;
   permissions?: PermissionResolver;
@@ -109,9 +115,10 @@ export interface Options extends Partial<ClientConfig>, KyroConfig {
   onFrameworkError?: FrameworkErrorHandler;
   componentMiddleware?: readonly ComponentMiddleware[];
   rateLimit?: RateLimitPolicy;
-  autoDefer?: false | { after?: number; private?: boolean };
+  autoDefer?: AutoDefer;
   timeout?: number;
   shutdownTimeout?: number;
+  handleSignals?: boolean;
   syncRetries?: number;
   syncLock?: SyncLock;
   messages?: MessagePolicy;
@@ -121,24 +128,35 @@ export interface Options extends Partial<ClientConfig>, KyroConfig {
 
 export class Kyro {
   public readonly client: DiscordBot;
-  public readonly commands: Registry;
+  public readonly commands = new Registry();
   public readonly appID: string;
   public readonly prefix: string | PrefixResolver;
   public readonly db: DrizzleDB<any> | undefined;
   public readonly ownerIDs: readonly string[];
-  public readonly version = "0.1.0";
+  public readonly version = version;
   public readonly services: Services;
   public readonly signal: AbortSignal;
+  public readonly runtime: DiscordRuntime;
 
-  readonly #connection: Connection;
+  readonly #options: Options;
+  readonly #config: KyroConfig;
   readonly #work = new WorkTracker();
+  readonly #connection: Connection;
   readonly #registrar: Registrar;
+  readonly #router: Router;
+  readonly #cmpRouter?: CmpRouter;
+  readonly #cmdLoader?: CmdLoader;
   readonly #evtLoader?: EvtLoader;
   readonly #cmpLoader?: CmpLoader;
   readonly #pluginLoader?: PluginLoader;
-  readonly #onFrameworkError?: FrameworkErrorHandler;
-  public readonly runtime: DiscordRuntime;
-  #reload: (() => Promise<void>) | undefined;
+  #loading: Promise<void> | undefined;
+  #reloading: Promise<void> | undefined;
+  #ownCommands: readonly Cmd[] = [];
+
+  public readonly ownerOnly: Middleware = async (ctx, next) => {
+    if (this.ownerIDs.includes(String(ctx.author.id))) await next();
+  };
+
   readonly #shutdown = (): void => {
     void this.stop().catch((error) => log.error("Shutdown failed.", error));
   };
@@ -146,78 +164,30 @@ export class Kyro {
   public constructor(options: Options) {
     validateConfig(options);
     setLogger(options.logger);
-    const client = options.client ?? options;
+    const client = (options.client ?? options) as ClientConfig;
     const config = options.config ?? options;
 
-    if (!client.token?.trim()) {
-      throw new TypeError("Kyro requires a Discord bot token.");
-    }
-
-    if (!client.appID?.trim()) {
-      throw new TypeError("Kyro requires a Discord application ID.");
-    }
-    if (!client.intents)
-      throw new TypeError("Kyro requires Discord gateway intents.");
-    if (!/^\d{15,22}$/.test(client.appID))
-      throw new TypeError("Kyro requires a valid Discord application ID.");
-    if (config.guildID !== undefined && !/^\d{15,22}$/.test(config.guildID))
-      throw new TypeError("Kyro requires a valid Discord guild ID.");
-    for (const guild of config.guilds ?? [])
-      if (!/^\d{15,22}$/.test(guild))
-        throw new TypeError(`Kyro guild ID "${guild}" is invalid.`);
-    if (config.sync === "guild" && !config.guildID)
-      throw new TypeError('Kyro sync: "guild" requires guildID.');
-
-    if (config.prefix !== undefined && !config.prefix) {
-      throw new TypeError("Kyro's command prefix cannot be empty.");
-    }
-
-    if (
-      config.cooldown !== undefined &&
-      (!Number.isFinite(config.cooldown) || config.cooldown < 0)
-    ) {
-      throw new TypeError(
-        "Kyro's cooldown must be zero or a positive number of seconds.",
-      );
-    }
-
-    const token = client.token!;
-    const appID = client.appID!;
-
-    this.appID = appID;
+    this.#options = options;
+    this.#config = config;
+    this.appID = client.appID;
     this.prefix = config.prefix ?? "!";
     this.db = options.database;
     this.ownerIDs = Object.freeze([...(config.ownerIDs ?? [])]);
     this.services = new Services(options.services);
     this.signal = this.#work.signal;
-    this.#onFrameworkError = options.onFrameworkError;
-    let makePresence = client.gateway?.makePresence;
-    const presenceConfig = client.presence;
-    if (presenceConfig !== undefined) {
-      if (isDeviceStatus(presenceConfig.status)) {
-        status(presenceConfig.status);
-        const { status: _device, ...rest } = presenceConfig;
-        makePresence = async () => presence(rest) as never;
-      } else {
-        makePresence = async () => presence(presenceConfig) as never;
-      }
-    }
-    this.runtime = new DiscordRuntime({
-      token,
-      applicationId: BigInt(appID),
-      intents: client.intents,
-      gateway: {
-        ...client.gateway,
-        properties: deviceProperties() ?? client.gateway?.properties,
-        makePresence,
-      },
-      rest: client.rest,
-    });
+    this.runtime = createRuntime(client);
     this.client = this.runtime.bot;
-    this.commands = new Registry();
 
-    const router = new Router({
+    const shared = {
       runtime: this.runtime,
+      services: this.services,
+      work: this.#work,
+      timeout: options.timeout,
+      messagePolicy: options.messages,
+      instrumentation: options.instrumentation,
+    };
+    this.#router = new Router({
+      ...shared,
       registry: this.commands,
       prefix: this.prefix,
       getAlias: config.getAlias,
@@ -225,125 +195,50 @@ export class Kyro {
       onError: options.onError,
       middleware: config.middleware,
       replies: options.replies,
-      services: this.services,
-      work: this.#work,
       onFrameworkError: options.onFrameworkError,
       autoDefer: options.autoDefer,
-      timeout: options.timeout,
-      messagePolicy: options.messages,
       groupMiddleware: options.groupMiddleware,
-      instrumentation: options.instrumentation,
     });
-
-    const registrar = new Registrar({
+    this.#registrar = new Registrar({
       bot: this.client,
-      appID,
       guildID: config.sync === "guild" ? config.guildID : undefined,
       guilds: config.guilds,
       retries: options.syncRetries,
       lock: options.syncLock,
     });
-    this.#registrar = registrar;
-    const cmdLoader = config.commands
-      ? new CmdLoader(this.commands, config.commands)
-      : undefined;
-    const evtLoader = config.events
-      ? new EvtLoader(this.runtime, config.events, this, {
-          work: this.#work,
-          onError: options.onFrameworkError,
-          instrumentation: options.instrumentation,
-        })
-      : undefined;
-    const cmpLoader = config.components
-      ? new CmpLoader(config.components)
-      : undefined;
-    const cmpRouter = cmpLoader
-      ? new CmpRouter({
-          runtime: this.runtime,
-          loader: cmpLoader,
-          services: this.services,
-          work: this.#work,
-          cooldown: config.cooldown,
-          middleware: options.componentMiddleware,
-          onError: options.onFrameworkError,
-          timeout: options.timeout,
-          messagePolicy: options.messages,
-          instrumentation: options.instrumentation,
-        })
-      : undefined;
-    const pluginLoader = config.plugins?.length
-      ? new PluginLoader(config.plugins, options.onFrameworkError)
-      : undefined;
-    this.#evtLoader = evtLoader;
-    this.#cmpLoader = cmpLoader;
-    this.#pluginLoader = pluginLoader;
+
+    if (config.commands)
+      this.#cmdLoader = new CmdLoader(this.commands, config.commands);
+    if (config.events)
+      this.#evtLoader = new EvtLoader({
+        ...shared,
+        directory: config.events,
+        kyro: this,
+        onError: options.onFrameworkError,
+      });
+    if (config.components) {
+      this.#cmpLoader = new CmpLoader(config.components);
+      this.#cmpRouter = new CmpRouter({
+        ...shared,
+        loader: this.#cmpLoader,
+        cooldown: config.cooldown,
+        middleware: options.componentMiddleware,
+        onError: options.onFrameworkError,
+      });
+    }
+    if (config.plugins?.length)
+      this.#pluginLoader = new PluginLoader(
+        config.plugins,
+        options.onFrameworkError,
+      );
 
     this.#connection = new Connection({
       runtime: this.runtime,
-      beforeStart: async () => {
-        await this.#hook("beforeLoad", options.hooks?.beforeLoad);
-        if (this.db) log.info("Database connected.");
-        await cmdLoader?.load();
-        await evtLoader?.load();
-        await cmpLoader?.load();
-        await pluginLoader?.load(this);
-        this.#addBuiltins(config);
-        this.#validateIntents();
-        this.commands.seal();
-        log.info(
-          `Loaded ${this.commands.size} command${this.commands.size === 1 ? "" : "s"}.`,
-        );
-        router.attach();
-        cmpRouter?.attach();
-        await this.#hook("afterLoad", options.hooks?.afterLoad);
-        await this.#hook("beforeStart", options.hooks?.beforeStart);
-      },
-      afterStart: async () => {
-        if (config.sync !== "none") await this.#sync();
-        const name =
-          runtimeStats(this.client).user?.username ?? String(this.client.id);
-        log.info(
-          `${name} is online (${config.sync === "guild" ? "guild" : config.sync === "none" ? "sync disabled" : "global"} commands).`,
-        );
-        await this.#hook("afterStart", options.hooks?.afterStart);
-      },
-      beforeStop: async () => {
-        await this.#hook("beforeStop", options.hooks?.beforeStop);
-        await options.onStop?.();
-        this.#work.stop();
-        router.detach();
-        cmpRouter?.detach();
-        await this.#work.drain(options.shutdownTimeout ?? 10_000);
-        evtLoader?.unload();
-        await pluginLoader?.unload(this);
-      },
-      afterStop: async () => {
-        await this.db?.close();
-        await this.services.dispose();
-        await this.#hook("afterStop", options.hooks?.afterStop);
-      },
+      beforeStart: () => this.#prepare(),
+      afterStart: () => this.#announce(),
+      beforeStop: () => this.#teardown(),
+      afterStop: () => this.#dispose(),
     });
-    this.#reload = async () => {
-      if (!this.isReady)
-        throw new Error("Kyro must be running before it can reload.");
-      router.detach();
-      cmpRouter?.detach();
-      evtLoader?.unload();
-      this.commands.reset();
-      await cmdLoader?.reload();
-      await evtLoader?.load();
-      await cmpLoader?.reload();
-      await pluginLoader?.reload(this);
-      this.#addBuiltins(config);
-      this.commands.seal();
-      router.attach();
-      cmpRouter?.attach();
-      if (config.sync !== "none") await this.#sync();
-      log.info(`Reloaded ${this.commands.size} commands.`);
-      await this.#hook("afterReload", options.hooks?.afterReload);
-    };
-    process.once("SIGINT", this.#shutdown);
-    process.once("SIGTERM", this.#shutdown);
   }
 
   public get isReady(): boolean {
@@ -370,23 +265,32 @@ export class Kyro {
   }
 
   public stop(): Promise<void> {
-    process.off("SIGINT", this.#shutdown);
-    process.off("SIGTERM", this.#shutdown);
+    for (const signal of signals) process.off(signal, this.#shutdown);
     return this.#connection.stop();
   }
 
   public reload(): Promise<void> {
-    if (!this.#reload)
-      return Promise.reject(new Error("Kyro is not initialized."));
-    return this.#reload();
+    if (!this.isReady)
+      return Promise.reject(
+        new Error("Kyro must be running before it can reload."),
+      );
+    return (this.#reloading ??= this.#reload().finally(
+      () => (this.#reloading = undefined),
+    ));
   }
 
-  public commandDiff(): Promise<SyncDiff[]> {
+  public async commandDiff(): Promise<SyncDiff[]> {
+    await this.#load();
     return this.#registrar.diff(this.commands);
   }
 
-  public syncCommands(): Promise<void> {
-    return this.#sync();
+  public async syncCommands(): Promise<void> {
+    await this.#load();
+    try {
+      await this.#registrar.sync(this.commands);
+    } catch (cause) {
+      throw await this.#failure({ phase: "sync", cause });
+    }
   }
 
   public health(): HealthSnapshot {
@@ -405,64 +309,175 @@ export class Kyro {
     };
   }
 
-  #addBuiltins(config: KyroConfig): void {
-    const enabled = new Set(config.builtins ?? []);
-    if (config.help === true) enabled.add("help");
-    addBuiltins(this.commands, this, enabled);
+  async #prepare(): Promise<void> {
+    if (this.#options.handleSignals !== false)
+      for (const signal of signals) process.once(signal, this.#shutdown);
+    await this.#load();
+    this.#checkIntents();
+    log.info(
+      `Loaded ${this.commands.size} command${this.commands.size === 1 ? "" : "s"}.`,
+    );
+    this.#attach();
+    await this.#hook("afterLoad");
+    await this.#hook("beforeStart");
   }
 
-  async #hook(
-    name: keyof LifecycleHooks,
-    hook?: (kyro: Kyro) => void | Promise<void>,
-  ): Promise<void> {
-    if (!hook) return;
+  async #announce(): Promise<void> {
+    const { sync = "global" } = this.#config;
+    if (sync !== "none") await this.syncCommands();
+    const name = runtimeStats(this.client).user?.username ?? this.client.id;
+    const mode = sync === "none" ? "sync disabled" : `${sync} commands`;
+    log.info(`${name} is online (${mode}).`);
+    await this.#hook("afterStart");
+  }
+
+  async #teardown(): Promise<void> {
+    await settle([
+      () => this.#hook("beforeStop"),
+      () => this.#options.onStop?.(),
+      async () => {
+        this.#work.stop();
+        this.#detach();
+        await this.#work.drain(this.#options.shutdownTimeout);
+      },
+      () => this.#evtLoader?.unload(),
+      () => this.#pluginLoader?.unload(this),
+    ]);
+  }
+
+  async #dispose(): Promise<void> {
+    for (const signal of signals) process.off(signal, this.#shutdown);
+    await settle([
+      () => this.services.dispose(),
+      () => this.db?.close(),
+      () => this.#hook("afterStop"),
+    ]);
+  }
+
+  #load(): Promise<void> {
+    return (this.#loading ??= (async () => {
+      await this.#hook("beforeLoad");
+      await this.#fill(false);
+    })());
+  }
+
+  async #fill(fresh: boolean): Promise<void> {
+    const [commands = [], events, components, plugins] = await Promise.all([
+      this.#cmdLoader?.read(fresh),
+      this.#evtLoader?.read(fresh),
+      this.#cmpLoader?.read(fresh),
+      this.#pluginLoader?.read(fresh),
+    ]);
+    if (fresh) await this.#pluginLoader?.unload(this);
+    else this.#ownCommands = this.commands.values();
+
+    const restore = this.commands.reset();
     try {
-      await hook(this);
-    } catch (cause) {
-      const error = new FrameworkError({
-        phase: "lifecycle",
-        route: name,
-        cause,
-      });
-      if (this.#onFrameworkError)
-        await Promise.resolve(this.#onFrameworkError(error)).catch(
-          () => undefined,
-        );
+      for (const command of this.#ownCommands) this.commands.add(command);
+      this.#cmdLoader?.add(commands);
+      if (plugins) await this.#pluginLoader?.use(plugins, this);
+      const builtins = new Set(this.#config.builtins);
+      if (this.#config.help) builtins.add("help");
+      addBuiltins(this.commands, this, builtins);
+      this.#registrar.payloads(this.commands);
+    } catch (error) {
+      restore();
       throw error;
+    }
+    if (events) this.#evtLoader?.use(events);
+    if (components) this.#cmpLoader?.use(components);
+    this.commands.seal();
+  }
+
+  async #reload(): Promise<void> {
+    this.#detach();
+    try {
+      await this.#fill(true);
+    } finally {
+      this.#attach();
+    }
+    if (this.#config.sync !== "none") await this.syncCommands();
+    log.info(`Reloaded ${this.commands.size} commands.`);
+    await this.#hook("afterReload");
+  }
+
+  #attach(): void {
+    this.#router.attach();
+    this.#cmpRouter?.attach();
+  }
+
+  #detach(): void {
+    this.#router.detach();
+    this.#cmpRouter?.detach();
+  }
+
+  async #hook(name: keyof LifecycleHooks): Promise<void> {
+    const hook: Hook | undefined = this.#options.hooks?.[name];
+    try {
+      await hook?.(this);
+    } catch (cause) {
+      throw await this.#failure({ phase: "lifecycle", route: name, cause });
     }
   }
 
-  async #sync(): Promise<void> {
-    try {
-      await this.#registrar.sync(this.commands);
-    } catch (cause) {
-      const error = new FrameworkError({ phase: "sync", cause });
-      if (this.#onFrameworkError)
-        await Promise.resolve(this.#onFrameworkError(error)).catch(
-          () => undefined,
-        );
-      throw error;
-    }
+  async #failure(details: FrameworkErrorDetails): Promise<FrameworkError> {
+    const error = new FrameworkError(details);
+    if (this.#options.onFrameworkError)
+      await report(error, this.#options.onFrameworkError);
+    return error;
   }
 
-  #validateIntents(): void {
+  #checkIntents(): void {
+    const intents = Number(this.client.gateway.intents);
     if (
       this.commands.hasGuildMessages &&
-      (Number(this.client.gateway.intents) & ((1 << 9) | (1 << 15))) !==
-        ((1 << 9) | (1 << 15))
-    ) {
+      (intents & messageIntents) !== messageIntents
+    )
       throw new Error(
         "Message and hybrid commands require the GuildMessages and MessageContent intents.",
       );
-    }
-
-    if (
-      this.commands.hasDMs &&
-      (Number(this.client.gateway.intents) & (1 << 12)) === 0
-    ) {
+    if (this.commands.hasDMs && !(intents & GatewayIntents.DirectMessages))
       throw new Error(
         "Message and hybrid DM commands require the DirectMessages intent.",
       );
+  }
+}
+
+function createRuntime(client: ClientConfig): DiscordRuntime {
+  const { status, activity } = client.presence ?? {};
+  const isDevice = isDeviceStatus(status);
+  const properties =
+    deviceProperties(isDevice ? status : undefined) ??
+    client.gateway?.properties;
+  const initial = client.presence && {
+    status: isDevice ? undefined : status,
+    activity,
+  };
+  return new DiscordRuntime({
+    token: client.token,
+    applicationId: BigInt(client.appID),
+    intents: client.intents,
+    rest: client.rest,
+    gateway: {
+      ...client.gateway,
+      ...(properties ? { properties } : {}),
+      ...(initial
+        ? { makePresence: async () => presence(initial) as never }
+        : {}),
+    },
+  });
+}
+
+async function settle(steps: (() => void | Promise<void>)[]): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
     }
   }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length)
+    throw new AggregateError(errors, "Kyro did not shut down cleanly.");
 }

@@ -10,6 +10,9 @@ const aliases: Record<string, string> = {
   scsearch: "soundcloud",
 };
 
+const goodMatch = 0.9;
+const closeMatch = 0.55;
+
 export class Search {
   readonly #manager: Manager;
   readonly #source: string;
@@ -59,8 +62,9 @@ export class Search {
         const score = match(candidate, value);
         if (!best || score > best.score) best = { track: candidate, score };
       }
+      if (best && best.score >= goodMatch) break;
     }
-    if (!best || best.score < 0.55) return null;
+    if (!best || best.score < closeMatch) return null;
 
     best.track.title = value.title;
     best.track.author = value.author;

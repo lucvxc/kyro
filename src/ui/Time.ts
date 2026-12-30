@@ -11,7 +11,7 @@ export function unix(value: Date | number = Date.now()): number {
 }
 
 export function duration(input: string): number {
-  const value = input.trim().toLowerCase();
+  const value = input.replace(/\s+/g, "").toLowerCase();
   if (/^\d+$/.test(value)) return Number(value) * 1_000;
 
   const units = {
@@ -21,12 +21,8 @@ export function duration(input: string): number {
     d: 86_400_000,
     w: 604_800_000,
   } as const;
-  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)\s*([smhdw])/g)];
-  if (
-    !parts.length ||
-    parts.map((part) => part[0]).join("") !== value.replaceAll(" ", "")
-  )
-    return 0;
+  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)([smhdw])/g)];
+  if (parts.map((part) => part[0]).join("") !== value) return 0;
   return Math.round(
     parts.reduce(
       (total, part) =>

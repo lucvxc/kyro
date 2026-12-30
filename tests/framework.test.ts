@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, test } from "node:test";
+import { expect } from "@std/expect";
 import {
   ApplicationCommandOptionTypes,
   BitwisePermissionFlags,
@@ -22,6 +23,7 @@ import { createTestKyro } from "../src/testing/Harness.ts";
 import { validateConfig, ConfigurationError } from "../src/core/Config.ts";
 import { WorkTracker } from "../src/core/Work.ts";
 import { Context } from "../src/commands/Context.ts";
+import { Words } from "../src/commands/Words.ts";
 import { ComponentContext } from "../src/components/Context.ts";
 import {
   DiscordRuntime,
@@ -78,9 +80,9 @@ describe("Discordeno migration boundary", () => {
       guild,
       member,
     );
-    expect(
-      (permissions! & BitwisePermissionFlags.MANAGE_MESSAGES) !== 0n,
-    ).toBeTrue();
+    expect((permissions! & BitwisePermissionFlags.MANAGE_MESSAGES) !== 0n).toBe(
+      true,
+    );
   });
 
   test("uses voice states hydrated before the music plugin starts", () => {
@@ -105,9 +107,9 @@ describe("Discordeno migration boundary", () => {
       [2n, { guildId: 10n, userId: 2n, channelId: 20n } as never],
     ]);
 
-    expect(voiceChannelOccupied(states.values(), 10n, "20", 1n)).toBeTrue();
+    expect(voiceChannelOccupied(states.values(), 10n, "20", 1n)).toBe(true);
     states.delete(2n);
-    expect(voiceChannelOccupied(states.values(), 10n, "20", 1n)).toBeFalse();
+    expect(voiceChannelOccupied(states.values(), 10n, "20", 1n)).toBe(false);
   });
 
   test("detects when Discord drops the bot from voice", () => {
@@ -118,9 +120,9 @@ describe("Discordeno migration boundary", () => {
       ],
     ]);
 
-    expect(botInVoice(states, 10n, 1n)).toBeTrue();
+    expect(botInVoice(states, 10n, 1n)).toBe(true);
     states.get(10n)?.delete(1n);
-    expect(botInVoice(states, 10n, 1n)).toBeFalse();
+    expect(botInVoice(states, 10n, 1n)).toBe(false);
   });
 
   test("reports unexpected player loss and keeps a larger reconnect budget", () => {
@@ -237,15 +239,14 @@ describe("Discordeno migration boundary", () => {
       mentions: [],
     };
 
-    const ctx = new Context(
-      "message",
-      message as never,
+    const ctx = new Context({
+      source: "message",
+      input: message as never,
       command,
-      ["founder"],
-      undefined,
-      ",",
-      runtime.bot,
-    );
+      words: new Words("founder"),
+      prefix: ",",
+      bot: runtime.bot,
+    });
 
     expect(ctx.issue).toBeUndefined();
     expect(ctx.role("role")).toBe(role);
@@ -276,15 +277,14 @@ describe("Discordeno migration boundary", () => {
       mentions: [],
     };
 
-    const ctx = new Context(
-      "message",
-      message as never,
+    const ctx = new Context({
+      source: "message",
+      input: message as never,
       command,
-      [`<#${channel.id}>`],
-      undefined,
-      ",",
-      runtime.bot,
-    );
+      words: new Words(`<#${channel.id}>`),
+      prefix: ",",
+      bot: runtime.bot,
+    });
 
     expect(ctx.issue).toBeUndefined();
     expect(ctx.channel("channel")?.id).toBe(channel.id);
@@ -536,7 +536,12 @@ describe("Discordeno migration boundary", () => {
       guild: { id: guild.id },
       channelId: 2n,
     } as unknown as DiscordInteraction;
-    const ctx = new Context("slash", interaction, command);
+    const ctx = new Context({
+      source: "slash",
+      input: interaction,
+      command,
+      bot: interaction.bot,
+    });
 
     expect(ctx.guild?.name).toBe("After");
     expect(ctx.guild?.channels).toBe(channels);
@@ -654,13 +659,13 @@ describe("Discordeno migration boundary", () => {
 
     runtime.bot.events.channelCreate?.({ id: 2n, guildId: guild.id } as never);
     runtime.bot.events.roleCreate?.({ id: 3n, guildId: guild.id } as never);
-    expect(guild.channels.has(2n)).toBeTrue();
-    expect(guild.roles.has(3n)).toBeTrue();
+    expect(guild.channels.has(2n)).toBe(true);
+    expect(guild.roles.has(3n)).toBe(true);
 
     runtime.bot.events.channelDelete?.({ id: 2n, guildId: guild.id } as never);
     runtime.bot.events.roleDelete?.({ roleId: 3n, guildId: guild.id });
-    expect(guild.channels.has(2n)).toBeFalse();
-    expect(guild.roles.has(3n)).toBeFalse();
+    expect(guild.channels.has(2n)).toBe(false);
+    expect(guild.roles.has(3n)).toBe(false);
   });
 
   test("does not append the discontinued discriminator to modern users", () => {
@@ -790,7 +795,7 @@ describe("Discordeno migration boundary", () => {
     });
     tracker.stop();
     await tracker.drain();
-    expect(complete).toBeTrue();
+    expect(complete).toBe(true);
     expect(tracker.size).toBe(0);
   });
 
@@ -822,7 +827,12 @@ describe("Discordeno migration boundary", () => {
       syntax: "slow",
       run() {},
     } as Entry;
-    const ctx = new Context("slash", interaction, command);
+    const ctx = new Context({
+      source: "slash",
+      input: interaction,
+      command,
+      bot: interaction.bot,
+    });
     await ctx.defer();
     await ctx.reply("Done");
     expect(calls).toEqual(["defer", "edit"]);

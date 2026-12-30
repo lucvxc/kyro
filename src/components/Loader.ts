@@ -1,62 +1,75 @@
 import { resolve } from "node:path";
-import { moduleUrl, scan } from "../core/Files.ts";
-import { assertCmp, type Cmp } from "./Cmp.ts";
+import { readModules } from "../core/Files.ts";
+import { assertCmp, matchId, type Cmp } from "./Cmp.ts";
+
+export interface CmpMatch {
+  item: Cmp;
+  params: string[];
+}
 
 export class Loader {
   readonly #directory: string;
-  readonly #items: Cmp[] = [];
+  #items: readonly Cmp[] = [];
   #loaded = false;
-  #loads = 0;
-  public get size(): number {
-    return this.#items.length;
-  }
 
   public constructor(directory: string) {
     this.#directory = resolve(directory);
   }
 
+  public get size(): number {
+    return this.#items.length;
+  }
+
   public async load(): Promise<void> {
-    if (this.#loaded) return;
-    for (const file of await scan(this.#directory)) {
-      const module = (await import(moduleUrl(file, this.#loads > 0))) as {
-        default?: unknown;
-      };
-      const value = module.default;
-      try {
-        assertCmp(value);
-      } catch {
-        throw new TypeError(
-          `Component file "${file}" must have a default component export.`,
-        );
-      }
-      const item = value;
-      if (
-        this.#items.some((existing) => String(existing.id) === String(item.id))
-      )
-        throw new Error(`Duplicate component id "${item.id}".`);
-      this.#items.push(item);
-    }
-    this.#loaded = true;
-    this.#loads += 1;
+    if (!this.#loaded) this.use(await this.read());
   }
 
   public async reload(): Promise<void> {
-    this.#items.length = 0;
-    this.#loaded = false;
-    await this.load();
+    this.use(await this.read(true));
   }
 
-  public get(id: string): { item: Cmp; params: string[] } | undefined {
+  public async read(fresh = false): Promise<Cmp[]> {
+    const modules = await readModules(this.#directory, fresh);
+    const items = modules.flatMap(({ file, values }) =>
+      values.map((value) => {
+        assertFile(value, file);
+        return value;
+      }),
+    );
+    const ids = new Set<string>();
+    for (const { id } of items) {
+      if (ids.has(String(id)))
+        throw new Error(`Duplicate component id "${id}".`);
+      ids.add(String(id));
+    }
+    return items;
+  }
+
+  public use(items: readonly Cmp[]): void {
+    this.#items = items.toSorted((a, b) => idLength(b) - idLength(a));
+    this.#loaded = true;
+  }
+
+  public get(id: string): CmpMatch | undefined {
     for (const item of this.#items) {
-      if (typeof item.id === "string") {
-        const base = item.id.split(":");
-        if (id.split(":").slice(0, base.length).join(":") === item.id)
-          return { item, params: id.split(":").slice(base.length) };
-      } else {
-        const match = id.match(item.id);
-        if (match) return { item, params: match.slice(1) };
-      }
+      const params = matchId(item, id);
+      if (params) return { item, params };
     }
     return undefined;
   }
+}
+
+function assertFile(value: unknown, file: string): asserts value is Cmp {
+  try {
+    assertCmp(value);
+  } catch (cause) {
+    throw new TypeError(
+      `Component file "${file}" must have a default component export.`,
+      { cause },
+    );
+  }
+}
+
+function idLength({ id }: Cmp): number {
+  return typeof id === "string" ? id.length : 0;
 }

@@ -1,11 +1,12 @@
+import type { CreateApplicationCommand } from "discordeno";
 import type { DiscordBot } from "../core/Discord.ts";
-
 import { compileSlash } from "./Compiler.ts";
 import type { Registry } from "./Registry.ts";
 
+type Scope = "global" | `guild:${string}`;
+
 export interface RegistrarOptions {
   bot: DiscordBot;
-  appID: string;
   guildID?: string;
   guilds?: readonly string[];
   retries?: number;
@@ -17,139 +18,137 @@ export interface SyncLock {
 }
 
 export interface SyncDiff {
-  scope: "global" | `guild:${string}`;
+  scope: Scope;
   added: readonly string[];
   removed: readonly string[];
   retained: readonly string[];
   updated: readonly string[];
 }
 
+interface Payload {
+  guild?: string;
+  commands: CreateApplicationCommand[];
+}
+
+const comparedFields = [
+  "type",
+  "name",
+  "description",
+  "required",
+  "autocomplete",
+  "choices",
+  "value",
+  "minValue",
+  "maxValue",
+  "minLength",
+  "maxLength",
+  "channelTypes",
+  "options",
+];
+
 export class Registrar {
-  readonly #bot: DiscordBot;
-  readonly #guildID: string | undefined;
-  readonly #guilds: readonly string[];
-  readonly #retries: number;
-  readonly #lock?: SyncLock;
+  readonly #options: RegistrarOptions;
   #lastSync?: number;
 
   public constructor(options: RegistrarOptions) {
-    this.#bot = options.bot;
-    this.#guildID = options.guildID;
-    this.#guilds = options.guilds ?? [];
-    this.#retries = options.retries ?? 2;
-    this.#lock = options.lock;
+    this.#options = options;
   }
 
   public get lastSync(): number | undefined {
     return this.#lastSync;
   }
 
+  public payloads(registry: Registry): Payload[] {
+    const { guildID, guilds = [] } = this.#options;
+    const commands = registry.values();
+    if (guildID) return [{ guild: guildID, commands: compileSlash(commands) }];
+
+    const scopes = new Set([
+      ...guilds,
+      ...commands.flatMap((command) => command.guilds),
+    ]);
+    return [
+      {
+        commands: compileSlash(
+          commands.filter((command) => !command.guilds.length),
+        ),
+      },
+      ...[...scopes].map((guild) => ({
+        guild,
+        commands: compileSlash(
+          commands.filter((command) => command.guilds.includes(guild)),
+        ),
+      })),
+    ];
+  }
+
   public async sync(registry: Registry): Promise<void> {
-    const operation = () => this.#sync(registry);
-    await (this.#lock
-      ? this.#lock.run(`kyro:commands:${this.#guildID ?? "global"}`, operation)
+    const { guildID, lock, retries = 2 } = this.#options;
+    const payloads = this.payloads(registry);
+    const operation = async (): Promise<void> => {
+      await Promise.all(
+        payloads.map((payload) => retry(() => this.#upsert(payload), retries)),
+      );
+    };
+    await (lock
+      ? lock.run(`kyro:commands:${guildID ?? "global"}`, operation)
       : operation());
     this.#lastSync = Date.now();
   }
 
-  async #sync(registry: Registry): Promise<void> {
-    const commands = registry
-      .values()
-      .filter((command) => command.type !== "message");
-
-    if (this.#guildID) {
-      await retry(
-        () =>
-          this.#bot.helpers.upsertGuildApplicationCommands(
-            this.#guildID!,
-            compileSlash(commands),
-          ),
-        this.#retries,
-      );
-      return;
-    }
-
-    const guilds = new Set([
-      ...this.#guilds,
-      ...commands.flatMap((command) => command.guilds),
-    ]);
-    await Promise.all([
-      retry(
-        () =>
-          this.#bot.helpers.upsertGlobalApplicationCommands(
-            compileSlash(commands.filter((command) => !command.guilds.length)),
-          ),
-        this.#retries,
-      ),
-      ...[...guilds].map((guild) =>
-        retry(
-          () =>
-            this.#bot.helpers.upsertGuildApplicationCommands(
-              guild,
-              compileSlash(
-                commands.filter((command) => command.guilds.includes(guild)),
-              ),
-            ),
-          this.#retries,
+  public diff(registry: Registry): Promise<SyncDiff[]> {
+    const { helpers } = this.#options.bot;
+    return Promise.all(
+      this.payloads(registry).map(async ({ guild, commands }) =>
+        makeDiff(
+          guild ? `guild:${guild}` : "global",
+          guild
+            ? await helpers.getGuildApplicationCommands(guild)
+            : await helpers.getGlobalApplicationCommands(),
+          commands,
         ),
       ),
-    ]);
+    );
   }
 
-  public async diff(registry: Registry): Promise<SyncDiff[]> {
-    const commands = registry
-      .values()
-      .filter((command) => command.type !== "message");
-    if (this.#guildID) {
-      const current = await this.#bot.helpers.getGuildApplicationCommands(
-        this.#guildID,
-      );
-      return [
-        makeDiff(`guild:${this.#guildID}`, current, compileSlash(commands)),
-      ];
-    }
-    const current = await this.#bot.helpers.getGlobalApplicationCommands();
-    return [
-      makeDiff(
-        "global",
-        current,
-        compileSlash(commands.filter((command) => !command.guilds.length)),
-      ),
-    ];
+  #upsert({ guild, commands }: Payload): Promise<unknown> {
+    const { helpers } = this.#options.bot;
+    return guild
+      ? helpers.upsertGuildApplicationCommands(guild, commands)
+      : helpers.upsertGlobalApplicationCommands(commands);
   }
 }
 
-function makeDiff<
-  TCurrent extends { name: string },
-  TDesired extends { name: string },
->(
-  scope: SyncDiff["scope"],
-  current: readonly TCurrent[],
-  desired: readonly TDesired[],
+function makeDiff(
+  scope: Scope,
+  current: readonly { name: string }[],
+  desired: readonly { name: string }[],
 ): SyncDiff {
   const before = new Map(current.map((item) => [item.name, item]));
   const after = new Map(desired.map((item) => [item.name, item]));
+  const retained = [...after.keys()].filter((name) => before.has(name));
   return {
     scope,
     added: [...after.keys()].filter((name) => !before.has(name)),
     removed: [...before.keys()].filter((name) => !after.has(name)),
-    retained: [...after.keys()].filter((name) => before.has(name)),
-    updated: [...after.keys()].filter(
-      (name) =>
-        before.has(name) && shape(before.get(name)) !== shape(after.get(name)),
+    retained,
+    updated: retained.filter(
+      (name) => shape(before.get(name)) !== shape(after.get(name)),
     ),
   };
 }
 
 function shape(value: unknown): string {
-  if (!value || typeof value !== "object") return JSON.stringify(value);
-  const ignored = new Set(["id", "applicationId", "guildId", "version"]);
-  return JSON.stringify(
-    Object.fromEntries(
-      Object.entries(value).filter(
-        ([key, item]) => !ignored.has(key) && item !== undefined,
-      ),
-    ),
+  return JSON.stringify(pick(value));
+}
+
+function pick(value: unknown): unknown {
+  if (Array.isArray(value)) return value.length ? value.map(pick) : undefined;
+  if (typeof value !== "object" || value === null)
+    return value === false ? undefined : (value ?? undefined);
+  const item = value as Record<string, unknown>;
+  return Object.fromEntries(
+    comparedFields.map((field) => [field, pick(item[field])]),
   );
 }
 
@@ -157,15 +156,12 @@ async function retry<T>(
   operation: () => Promise<T>,
   retries: number,
 ): Promise<T> {
-  let error: unknown;
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     try {
       return await operation();
-    } catch (cause) {
-      error = cause;
-      if (attempt < retries)
-        await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+    } catch (error) {
+      if (attempt >= retries) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
     }
   }
-  throw error;
 }

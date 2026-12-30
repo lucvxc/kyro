@@ -26,18 +26,29 @@ Kyro owns its framework abstractions and routing. It does not wrap or emulate di
 
 ## Requirements
 
-- [Bun](https://bun.sh/) 1.3 or newer (recommended), or Node.js 22 or newer
-- TypeScript 5 or newer
+- [Deno](https://deno.com/) 2.4 or newer (recommended), or Node.js 22 or newer
 - A Discord application and bot token
 - Discordeno 21, installed automatically with Kyro
 
 Install Kyro in a new or existing project:
 
 ```sh
-bun add @lucvmf/kyro
+deno add npm:@lucvmf/kyro npm:discordeno@21
 ```
 
-Kyro includes Discordeno. Do not install discord.js.
+To use a local copy of this repository instead, link it in your `deno.json`:
+
+```json
+{
+  "links": ["../kyro"],
+  "imports": {
+    "@lucvmf/kyro": "jsr:@lucvmf/kyro@^0.2.0",
+    "discordeno": "npm:discordeno@^21.0.0"
+  }
+}
+```
+
+The CLI is then available as `deno run -A jsr:@lucvmf/kyro/cli`.
 
 ## Discord application setup
 
@@ -60,42 +71,21 @@ DISCORD_GUILD_ID=123456789012345678
 
 ## Create a bot
 
-The smallest working project needs a package file, TypeScript configuration, and entry point.
+The smallest working project needs a `deno.json` and an entry point.
 
-`package.json`:
+`deno.json`:
 
 ```json
 {
-  "type": "module",
-  "scripts": {
-    "dev": "bun --watch src/bot.ts",
-    "start": "bun src/bot.ts",
-    "check": "tsc --noEmit"
+  "tasks": {
+    "dev": "deno run -A --env-file --watch src/bot.ts",
+    "start": "deno run -A --env-file src/bot.ts",
+    "check": "deno check src"
   },
-  "dependencies": {
-    "@lucvmf/kyro": "latest"
-  },
-  "devDependencies": {
-    "@types/bun": "latest",
-    "typescript": "^5"
+  "imports": {
+    "@lucvmf/kyro": "npm:@lucvmf/kyro@^0.2.0",
+    "discordeno": "npm:discordeno@^21.0.0"
   }
-}
-```
-
-`tsconfig.json`:
-
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "skipLibCheck": true,
-    "types": ["bun"]
-  },
-  "include": ["src"]
 }
 ```
 
@@ -119,9 +109,9 @@ const bot = new Kyro({
   guildID,
   sync: guildID ? "guild" : "global",
   intents: GatewayIntents.Guilds,
-  commands: `${import.meta.dir}/commands`,
-  events: `${import.meta.dir}/events`,
-  components: `${import.meta.dir}/components`,
+  commands: `${import.meta.dirname}/commands`,
+  events: `${import.meta.dirname}/events`,
+  components: `${import.meta.dirname}/components`,
   hooks: {
     afterStart: (kyro) => {
       console.info(`Connected as ${kyro.client.id}.`);
@@ -147,7 +137,7 @@ export default cmd({
 Start the bot:
 
 ```sh
-bun run dev
+deno task dev
 ```
 
 The command should appear in the configured development server. An executable programmatic example also lives in [`examples/bot.ts`](./examples/bot.ts).
@@ -164,7 +154,7 @@ const bot = new Kyro({
     intents: GatewayIntents.Guilds,
   },
   config: {
-    commands: `${import.meta.dir}/commands`,
+    commands: `${import.meta.dirname}/commands`,
     sync: "guild",
     guildID,
   },
@@ -227,12 +217,13 @@ Request the smallest set of intents your application needs. Privileged intents m
 | `shutdownTimeout`     | `10000`       | Maximum time to drain active work.                                                     |
 | `componentMiddleware` | `[]`          | Global component and modal middleware.                                                 |
 | `groupMiddleware`     | `{}`          | Middleware keyed by command category or root.                                          |
+| `handleSignals`       | `true`        | Stops the bot cleanly on `SIGINT` and `SIGTERM`.                                       |
 | `messages`            | safe mentions | Default allowed-mention policy.                                                        |
 | `instrumentation`     | no-op         | Trace/span adapter suitable for OpenTelemetry.                                         |
 | `syncRetries`         | `2`           | Command-registration retry count.                                                      |
 | `syncLock`            | none          | Optional distributed synchronization lock.                                             |
 
-Paths passed to loaders should be absolute. With Bun, `` `${import.meta.dir}/commands` `` is the simplest portable choice.
+Paths passed to loaders should be absolute. `` `${import.meta.dirname}/commands` `` is the simplest portable choice.
 
 ## Project layout and file loaders
 
@@ -465,8 +456,8 @@ export default cmd({
   name: "ban",
   description: "Ban a member.",
   context: "guild",
-  permissions: ["BanMembers"],
-  botPermissions: ["BanMembers"],
+  permissions: ["BAN_MEMBERS"],
+  botPermissions: ["BAN_MEMBERS"],
   // ...
 });
 ```
@@ -535,9 +526,9 @@ Handle it in `src/components/profile-edit.ts`:
 import { cmp, modal } from "@lucvmf/kyro";
 
 export default cmp({
-  id: /^profile:edit:\\d+$/,
+  id: /^profile:edit:(\d+)$/,
   async run(ctx) {
-    const [, , ownerID] = ctx.params;
+    const [ownerID] = ctx.params;
     if (ctx.user.id.toString() !== ownerID) {
       await ctx.private("This is not your profile.");
       return;
@@ -567,7 +558,7 @@ Handle the submitted modal in another component module:
 import { cmp } from "@lucvmf/kyro";
 
 export default cmp({
-  id: /^profile:save:\\d+$/,
+  id: /^profile:save:(\d+)$/,
   async run(ctx) {
     const bio = ctx.field("bio") ?? "";
     await ctx.private(`Saved ${bio.length} characters.`);
@@ -577,7 +568,7 @@ export default cmp({
 
 Component contexts provide:
 
-- `id` and colon-separated `params`
+- `id` and `params` (trailing segments for string IDs, capture groups for regular expressions)
 - `user`, `guild`, and raw `interaction`
 - select `values`
 - modal helpers: `field()`, `strings()`, `channelIds()`, and `files()`
@@ -735,9 +726,9 @@ Startup order:
 7. Synchronize application commands unless `sync` is `"none"`
 8. `afterStart`
 
-`await bot.reload()` detaches routers, reloads definitions and plugins, reseals the registry, synchronizes commands, and invokes `afterReload`. The bot must already be ready.
+`await bot.reload()` reads every command, event, and component file first, then swaps them in, restarts plugins, synchronizes commands, and invokes `afterReload`. Commands added with `bot.command()` stay registered. If a file is broken, the old definitions keep running and the error is thrown. The bot must already be ready.
 
-`await bot.stop()` runs shutdown once, detaches routing, unloads plugins, closes the database, disposes services, and invokes stop hooks. `SIGINT` and `SIGTERM` use the same graceful path.
+`await bot.stop()` runs shutdown once, detaches routing, unloads plugins, closes the database, disposes services, and invokes stop hooks. `SIGINT` and `SIGTERM` use the same graceful path unless `handleSignals` is `false`. An instance starts and stops once; create a new `Kyro` to connect again.
 
 ## Direct Discordeno access
 
@@ -770,15 +761,15 @@ const profile = new BotProfile(bot.client, guildID);
 Before deploying, run the release gate:
 
 ```sh
-bun run check
-bun test
-bun run build
+deno task check
+deno task test
+deno task build
 ```
 
-For an application using Kyro, a simple production script can run the TypeScript entry point with Bun:
+An application using Kyro can run its TypeScript entry point directly:
 
 ```sh
-bun src/bot.ts
+deno run -A --env-file src/bot.ts
 ```
 
 Production recommendations:
@@ -963,10 +954,11 @@ expect(result.replies).toEqual(["Pong!"]);
 Kyro's own validation commands are:
 
 ```sh
-bun run format:check
-bun run check
-bun test
-bun run build
+deno install
+deno task format:check
+deno task check
+deno task test
+deno task build
 ```
 
 Contributions should preserve Kyro's public abstractions, keep Discordeno-specific operations at clear platform boundaries, and include focused tests for routing or lifecycle behavior.

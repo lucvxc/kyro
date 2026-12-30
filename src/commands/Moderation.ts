@@ -2,15 +2,30 @@ import {
   BitwisePermissionFlags,
   type Channel,
   type Member,
+  type PermissionStrings,
   type Role,
   type User,
 } from "discordeno";
 import type { DiscordBot } from "../core/Discord.ts";
+import { can, rolePermissions } from "../guild/Permissions.ts";
 import { UserError } from "./Errors.ts";
+
+const memberPage = 1_000;
+
 export interface ModOptions {
   reason?: string;
   deleteDays?: number;
 }
+
+interface Scope {
+  guildId: bigint;
+  ownerId: bigint;
+  roles: Map<bigint, Role>;
+  actor: Member;
+  me: Member;
+  target?: Member;
+}
+
 export class Moderation {
   public constructor(
     private readonly bot: DiscordBot,
@@ -21,7 +36,7 @@ export class Moderation {
     const days = options.deleteDays ?? 0;
     if (!Number.isInteger(days) || days < 0 || days > 7)
       throw new UserError("Message deletion must be between 0 and 7 days.");
-    await this.checkedMember(user, "ban", BitwisePermissionFlags.BAN_MEMBERS);
+    await this.#checkBan(user);
     await this.bot.helpers.banMember(
       this.guild(),
       user.id,
@@ -38,7 +53,7 @@ export class Moderation {
     );
   }
   public async kick(user: User, options: ModOptions = {}): Promise<void> {
-    await this.checkedMember(user, "kick", BitwisePermissionFlags.KICK_MEMBERS);
+    await this.check(user, "kick", "KICK_MEMBERS");
     await this.bot.helpers.kickMember(
       this.guild(),
       user.id,
@@ -56,11 +71,7 @@ export class Moderation {
       duration > 28 * 86_400_000
     )
       throw new UserError("Timeouts must be between 1 second and 28 days.");
-    await this.checkedMember(
-      user,
-      "timeout",
-      BitwisePermissionFlags.MODERATE_MEMBERS,
-    );
+    await this.check(user, "timeout", "MODERATE_MEMBERS");
     await this.bot.helpers.editMember(
       this.guild(),
       user.id,
@@ -92,11 +103,7 @@ export class Moderation {
     name: string | null,
     options: ModOptions = {},
   ): Promise<void> {
-    await this.checkedMember(
-      user,
-      "change the nickname of",
-      BitwisePermissionFlags.MANAGE_NICKNAMES,
-    );
+    await this.check(user, "change the nickname of", "MANAGE_NICKNAMES");
     await this.bot.helpers.editMember(
       this.guild(),
       user.id,
@@ -110,12 +117,15 @@ export class Moderation {
     add: boolean,
     options: ModOptions = {},
   ): Promise<void> {
-    const member = await this.checkedRole(
-      user,
-      role,
-      add ? "give a role to" : "remove a role from",
-    );
-    const hasRole = member.roles.includes(role.id);
+    const scope = await this.#scope(user);
+    this.#checkRole(scope, role);
+    if (user.id !== this.actor.id && user.id !== scope.ownerId)
+      this.#checkMember(
+        scope,
+        add ? "give a role to" : "remove a role from",
+        "MANAGE_ROLES",
+      );
+    const hasRole = scope.target!.roles.includes(role.id);
     if (add && hasRole)
       throw new UserError("That member already has that role.");
     if (!add && !hasRole)
@@ -138,45 +148,62 @@ export class Moderation {
     return add;
   }
   public async strip(user: User, options: ModOptions = {}): Promise<Role[]> {
-    const member = await this.member(user);
+    const scope = await this.#scope(user);
+    this.#checkMember(scope, "remove roles from", "MANAGE_ROLES");
+    const removable = scope.target!.roles.flatMap((id) => {
+      const role = scope.roles.get(id);
+      return role && !roleIssue(scope, role) ? [role] : [];
+    });
     await Promise.all(
-      member.roles.map((roleId) =>
+      removable.map((role) =>
         this.bot.helpers.removeRole(
           this.guild(),
           user.id,
-          roleId,
-          this.reason(options),
-        ),
-      ),
-    );
-    return [];
-  }
-  public async stripRole(
-    role: Role,
-    options: ModOptions = {},
-  ): Promise<number> {
-    const members = await this.bot.helpers.getMembers(this.guild(), {
-      limit: 1_000,
-    });
-    const targets = members.filter((member) => member.roles.includes(role.id));
-    await Promise.all(
-      targets.map((member) =>
-        this.bot.helpers.removeRole(
-          this.guild(),
-          member.id,
           role.id,
           this.reason(options),
         ),
       ),
     );
-    return targets.length;
+    return removable;
   }
-  public check(
+  public async stripRole(
+    role: Role,
+    options: ModOptions = {},
+  ): Promise<number> {
+    this.#checkRole(await this.#scope(), role);
+    let removed = 0;
+    let after: string | undefined;
+    while (true) {
+      const members = await this.bot.helpers.getMembers(this.guild(), {
+        limit: memberPage,
+        after,
+      });
+      const targets = members.filter((member) =>
+        member.roles.includes(role.id),
+      );
+      await Promise.all(
+        targets.map((member) =>
+          this.bot.helpers.removeRole(
+            this.guild(),
+            member.id,
+            role.id,
+            this.reason(options),
+          ),
+        ),
+      );
+      removed += targets.length;
+      if (members.length < memberPage) return removed;
+      after = String(members.at(-1)!.id);
+    }
+  }
+  public async check(
     user: User,
     action: string,
-    permission: bigint,
+    permission: PermissionStrings,
   ): Promise<Member> {
-    return this.checkedMember(user, action, permission);
+    const scope = await this.#scope(user);
+    this.#checkMember(scope, action, permission);
+    return scope.target!;
   }
   public async disconnect(user: User, options: ModOptions = {}): Promise<void> {
     await this.bot.helpers.editMember(
@@ -234,90 +261,60 @@ export class Moderation {
       throw new UserError("That user is not a member of this server.");
     });
   }
-  private async checkedMember(
-    user: User,
-    action: string,
-    permission: bigint,
-  ): Promise<Member> {
+  async #scope(user?: User): Promise<Scope> {
     const guildId = this.guild();
-    if (user.id === this.actor.id)
-      throw new UserError(`You cannot ${action} yourself.`);
-    const [guild, target, actor, me, roles] = await Promise.all([
-      this.bot.helpers.getGuild(guildId),
-      this.member(user),
-      this.bot.helpers.getMember(guildId, this.actor.id),
-      this.bot.helpers.getMember(guildId, this.bot.id),
-      this.bot.helpers.getRoles(guildId),
+    const { helpers } = this.bot;
+    const [guild, roles, actor, me, target] = await Promise.all([
+      helpers.getGuild(guildId),
+      helpers.getRoles(guildId),
+      helpers.getMember(guildId, this.actor.id),
+      helpers.getMember(guildId, this.bot.id),
+      user && this.member(user),
     ]);
-    if (target.id === guild.ownerId)
+    return {
+      guildId,
+      ownerId: guild.ownerId,
+      roles: new Map([...roles.values()].map((role) => [role.id, role])),
+      actor,
+      me,
+      target,
+    };
+  }
+  async #checkBan(user: User): Promise<void> {
+    const isMember = await this.bot.helpers
+      .getMember(this.guild(), user.id)
+      .then(() => true)
+      .catch(() => false);
+    const scope = await this.#scope(isMember ? user : undefined);
+    if (isMember) this.#checkMember(scope, "ban", "BAN_MEMBERS");
+    else checkPermission(scope, "ban", "BAN_MEMBERS");
+  }
+  #checkMember(
+    scope: Scope,
+    action: string,
+    permission: PermissionStrings,
+  ): void {
+    const target = scope.target!;
+    if (target.id === this.actor.id)
+      throw new UserError(`You cannot ${action} yourself.`);
+    if (target.id === scope.ownerId)
       throw new UserError(`You cannot ${action} the server owner.`);
-    if (!can(memberPermissions(me, roles, guildId), permission))
-      throw new UserError(`I do not have permission to ${action} members.`);
-    const position = (member: Member): number =>
-      Math.max(
-        0,
-        ...member.roles.map(
-          (id) => roles.find((role) => role.id === id)?.position ?? 0,
-        ),
-      );
-    if (target.id === me.id || position(target) >= position(me))
+    checkPermission(scope, action, permission);
+    const rank = position(scope, target);
+    if (target.id === scope.me.id || rank >= position(scope, scope.me))
       throw new UserError(
         `I cannot ${action} that member because of role hierarchy.`,
       );
-    if (actor.id !== guild.ownerId && position(target) >= position(actor))
+    if (!actorIsOwner(scope) && rank >= position(scope, scope.actor))
       throw new UserError(
         `You cannot ${action} that member because of role hierarchy.`,
       );
-    return target;
   }
-  private async checkedRole(
-    user: User,
-    role: Role,
-    action: string,
-  ): Promise<Member> {
-    const guildId = this.guild();
-    const [guild, target, actor, me, roles] = await Promise.all([
-      this.bot.helpers.getGuild(guildId),
-      this.member(user),
-      this.bot.helpers.getMember(guildId, this.actor.id),
-      this.bot.helpers.getMember(guildId, this.bot.id),
-      this.bot.helpers.getRoles(guildId),
-    ]);
-    if (
-      !can(
-        memberPermissions(me, roles, guildId),
-        BitwisePermissionFlags.MANAGE_ROLES,
-      )
-    )
+  #checkRole(scope: Scope, role: Role): void {
+    if (!can(memberBits(scope), "MANAGE_ROLES"))
       throw new UserError("I do not have permission to manage roles.");
-    if (role.id === guildId)
-      throw new UserError("The everyone role cannot be assigned or removed.");
-    if (role.managed)
-      throw new UserError("That role is managed by an integration.");
-
-    const position = (member: Member): number =>
-      Math.max(
-        0,
-        ...member.roles.map(
-          (id) => roles.find((item) => item.id === id)?.position ?? 0,
-        ),
-      );
-    if (role.position >= position(me))
-      throw new UserError("That role is too high for me to manage.");
-    if (actor.id !== guild.ownerId && role.position >= position(actor))
-      throw new UserError("That role is too high for you to manage.");
-
-    if (target.id !== actor.id && target.id !== guild.ownerId) {
-      if (target.id === me.id || position(target) >= position(me))
-        throw new UserError(
-          `I cannot ${action} that member because of role hierarchy.`,
-        );
-      if (actor.id !== guild.ownerId && position(target) >= position(actor))
-        throw new UserError(
-          `You cannot ${action} that member because of role hierarchy.`,
-        );
-    }
-    return target;
+    const issue = roleIssue(scope, role);
+    if (issue) throw new UserError(issue);
   }
   private reason(options: ModOptions): string {
     return (
@@ -326,24 +323,36 @@ export class Moderation {
   }
 }
 
-function memberPermissions(
-  member: Member,
-  roles: readonly Role[],
-  guildId: bigint,
-): bigint {
-  return roles.reduce(
-    (permissions, role) =>
-      role.id === guildId || member.roles.includes(role.id)
-        ? permissions | role.permissions.bitfield
-        : permissions,
-    0n,
-  );
+function checkPermission(
+  scope: Scope,
+  action: string,
+  permission: PermissionStrings,
+): void {
+  if (!can(memberBits(scope), permission))
+    throw new UserError(`I do not have permission to ${action} members.`);
 }
 
-function can(permissions: bigint, required: bigint): boolean {
-  const administrator = BitwisePermissionFlags.ADMINISTRATOR;
-  return (
-    (permissions & administrator) === administrator ||
-    (permissions & required) === required
-  );
+function roleIssue(scope: Scope, role: Role): string | undefined {
+  if (role.id === scope.guildId)
+    return "The everyone role cannot be assigned or removed.";
+  if (role.managed) return "That role is managed by an integration.";
+  if (role.position >= position(scope, scope.me))
+    return "That role is too high for me to manage.";
+  if (!actorIsOwner(scope) && role.position >= position(scope, scope.actor))
+    return "That role is too high for you to manage.";
+  return undefined;
+}
+
+function memberBits({ me, roles, guildId, ownerId }: Scope): bigint {
+  return me.id === ownerId
+    ? BitwisePermissionFlags.ADMINISTRATOR
+    : rolePermissions(me, roles, guildId);
+}
+
+function actorIsOwner({ actor, ownerId }: Scope): boolean {
+  return actor.id === ownerId;
+}
+
+function position({ roles }: Scope, member: Member): number {
+  return Math.max(0, ...member.roles.map((id) => roles.get(id)?.position ?? 0));
 }

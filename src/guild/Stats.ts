@@ -63,9 +63,7 @@ export class GuildStats {
     return this.guild.maxMembers ?? 0;
   }
   public get features(): string[] {
-    return Object.entries(this.guild.features)
-      .filter(([, enabled]) => enabled)
-      .map(([name]) => pretty(name));
+    return [...this.guild.features].map(pretty);
   }
   public get vanity(): string | null {
     return this.guild.vanityUrlCode
@@ -129,10 +127,8 @@ export class GuildStats {
   }
 }
 function pretty(value: string): string {
-  return value
-    .replaceAll("_", " ")
-    .toLowerCase()
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const words = value.replace(/([a-z\d])([A-Z])/g, "$1 $2");
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 export type GuildWithStats = Guild & { readonly stats: GuildStats };
 export function withStats(guild: Guild): GuildWithStats {

@@ -1,14 +1,18 @@
-import type { Context } from "./Context.ts";
-import type { Entry } from "./Cmd.ts";
+import type { PermissionStrings } from "discordeno";
+import { Cooldown, retryText } from "../core/Cooldown.ts";
+import {
+  consumeLimit,
+  MemoryRateLimitAdapter,
+  validateRateLimit,
+  type RateLimitPolicy,
+} from "../core/RateLimit.ts";
 import {
   getMemberPermissions,
   missingPermissions,
+  permissionError,
 } from "../guild/Permissions.ts";
-import {
-  MemoryRateLimitAdapter,
-  type RateLimitPolicy,
-  validateRateLimit,
-} from "../core/RateLimit.ts";
+import type { Entry } from "./Cmd.ts";
+import type { Context } from "./Context.ts";
 
 export type PermissionResolver = (
   ctx: Context,
@@ -17,17 +21,17 @@ export type PermissionResolver = (
 
 export class Guard {
   readonly #cooldown: number;
-  readonly #permissions: PermissionResolver | undefined;
-  readonly #uses = new Map<string, { expires: number; warned: boolean }>();
+  readonly #permissions?: PermissionResolver;
   readonly #rateLimit?: RateLimitPolicy;
-  readonly #defaultAdapter = new MemoryRateLimitAdapter();
+  readonly #cooldowns = new Cooldown();
+  readonly #limits = new MemoryRateLimitAdapter();
 
   public constructor(
     cooldown = 0,
     permissions?: PermissionResolver,
     rateLimit?: RateLimitPolicy,
   ) {
-    this.#cooldown = cooldown * 1_000;
+    this.#cooldown = cooldown;
     this.#permissions = permissions;
     if (rateLimit) validateRateLimit(rateLimit);
     this.#rateLimit = rateLimit;
@@ -37,141 +41,79 @@ export class Guard {
     command: Entry,
     ctx: Context,
   ): Promise<string | null | undefined> {
-    if (command.context === "guild" && !ctx.guild) {
+    if (command.context === "guild" && !ctx.guildId)
       return "This command can only be used in a server.";
-    }
-
-    if (command.context === "dms" && ctx.guild) {
+    if (command.context === "dms" && ctx.guildId)
       return "This command can only be used in DMs.";
-    }
 
-    if (command.permissions.length > 0) {
-      let permissions =
-        ctx.interaction?.member?.permissions?.bitfield ??
-        (ctx.guildId
-          ? await getMemberPermissions(
-              ctx.client,
-              ctx.guildId,
-              ctx.channelId,
-              ctx.author.id,
-              ctx.guild,
-              ctx.message?.member,
-            )
-          : undefined);
-      let missing = missingPermissions(permissions, command.permissions);
+    const missing = await missingFor(
+      ctx,
+      command.permissions,
+      ctx.author.id,
+      ctx.interaction?.member?.permissions?.bitfield,
+    );
+    if (missing.length && !(await this.#permissions?.(ctx, missing)))
+      return permissionError(missing);
 
-      if (missing.length > 0 && ctx.guildId) {
-        permissions = await getMemberPermissions(
-          ctx.client,
-          ctx.guildId,
-          ctx.channelId,
-          ctx.author.id,
-          undefined,
-          ctx.message?.member,
-        );
-        missing = missingPermissions(permissions, command.permissions);
-      }
+    const botMissing = await missingFor(
+      ctx,
+      command.botPermissions,
+      ctx.client.id,
+      ctx.interaction?.appPermissions,
+    );
+    if (botMissing.length) return permissionError(botMissing, true);
 
-      if (missing.length > 0 && !(await this.#permissions?.(ctx, missing))) {
-        const names = missing.map((name) =>
-          name.replace(/([a-z])([A-Z])/g, "$1 $2"),
-        );
-        return permissionError(names);
-      }
-    }
-
-    if (command.botPermissions.length > 0) {
-      let permissions =
-        ctx.interaction?.appPermissions ??
-        (ctx.guildId
-          ? await getMemberPermissions(
-              ctx.client,
-              ctx.guildId,
-              ctx.channelId,
-              ctx.client.id,
-              ctx.guild,
-            )
-          : undefined);
-      let missing = missingPermissions(permissions, command.botPermissions);
-      if (missing.length > 0 && ctx.guildId) {
-        permissions = await getMemberPermissions(
-          ctx.client,
-          ctx.guildId,
-          ctx.channelId,
-          ctx.client.id,
-        );
-        missing = missingPermissions(permissions, command.botPermissions);
-      }
-      if (missing.length > 0) {
-        const names = missing.map((name) =>
-          name.replace(/([a-z])([A-Z])/g, "$1 $2"),
-        );
-        return permissionError(names, true);
-      }
-    }
-
-    const policy = command.rateLimit ?? this.#rateLimit;
-    if (policy) {
-      validateRateLimit(policy);
-      const scope = policy.scope ?? "user";
-      const subject =
-        scope === "global"
-          ? "global"
-          : scope === "guild"
-            ? String(ctx.guildId ?? "dm")
-            : scope === "channel"
-              ? String(ctx.channelId)
-              : String(ctx.author.id);
-      const adapter = policy.adapter ?? this.#defaultAdapter;
-      const retry = await adapter.consume(
-        `${command.name}:${scope}:${subject}`,
-        policy.limit,
-        policy.window * 1_000,
-      );
-      if (retry > 0) return `Try again in ${retry}s.`;
-      return undefined;
-    }
-
-    if (this.#cooldown <= 0) return undefined;
-
-    const now = Date.now();
-    const key = `${command.name}:${ctx.author.id}`;
-    const active = this.#uses.get(key);
-
-    if (active && active.expires > now) {
-      if (active.warned) return null;
-
-      active.warned = true;
-      return `Try again in ${Math.ceil((active.expires - now) / 1_000)}s.`;
-    }
-
-    this.#uses.set(key, {
-      expires: now + this.#cooldown,
-      warned: false,
-    });
-    if (this.#uses.size > 1_000) this.#sweep(now);
-    return undefined;
+    return this.#throttle(command, ctx);
   }
 
-  #sweep(now: number): void {
-    for (const [key, use] of this.#uses) {
-      if (use.expires <= now) this.#uses.delete(key);
-    }
+  async #throttle(
+    command: Entry,
+    ctx: Context,
+  ): Promise<string | null | undefined> {
+    const policy = command.rateLimit ?? this.#rateLimit;
+    if (!policy)
+      return this.#cooldowns.check(
+        `${command.name}:${ctx.author.id}`,
+        this.#cooldown,
+      );
+
+    const retry = await consumeLimit(
+      command.name,
+      policy,
+      {
+        userId: ctx.author.id,
+        guildId: ctx.guildId,
+        channelId: ctx.input.channelId,
+      },
+      this.#limits,
+    );
+    return retry > 0 ? retryText(retry) : undefined;
   }
 }
 
-export function permissionError(
-  permissions: readonly string[],
-  bot = false,
-): string {
-  const names = permissions.map(
-    (permission) => `**\`${permission.replace(/([a-z])([A-Z])/g, "$1 $2")}\`**`,
+async function missingFor(
+  ctx: Context,
+  required: readonly PermissionStrings[],
+  userId: bigint,
+  known: bigint | undefined,
+): Promise<PermissionStrings[]> {
+  if (!required.length) return [];
+  const { guildId } = ctx;
+  if (!guildId) return missingPermissions(known, required);
+
+  const member = userId === ctx.author.id ? ctx.message?.member : undefined;
+  const read = (guild?: Context["guild"]) =>
+    getMemberPermissions(
+      ctx.client,
+      guildId,
+      ctx.channelId,
+      userId,
+      guild,
+      member,
+    );
+  const missing = missingPermissions(
+    known ?? (await read(ctx.guild)),
+    required,
   );
-  const list =
-    names.length === 1
-      ? names[0]
-      : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-  return bot
-    ? `I need the ${list} permission${names.length === 1 ? "" : "s"} to do that.`
-    : `You need the ${list} permission${names.length === 1 ? "" : "s"} to use this.`;
+  return missing.length ? missingPermissions(await read(), required) : [];
 }

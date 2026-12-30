@@ -4,8 +4,9 @@ import { Manager, type Track as MoonTrack } from "moonlink.js";
 
 import type { Context } from "../../commands/Context.ts";
 import { UserError } from "../../commands/Errors.ts";
-import { log } from "../../core/Log.ts";
 import { runtimeStats, type DiscordRuntime } from "../../core/Discord.ts";
+import { log } from "../../core/Log.ts";
+import { version } from "../../core/Version.ts";
 import { DiscordConnector } from "./Connector.ts";
 import { Player, track } from "./Player.ts";
 import { Search } from "./Search.ts";
@@ -14,8 +15,15 @@ import type {
   Loop,
   MusicEvents,
   MusicOptions,
+  NodeOptions,
   Track,
 } from "./Types.ts";
+
+type Timer = ReturnType<typeof setTimeout>;
+type TimerKind = "empty" | "idle" | "recovery";
+
+const recoveryDelay = 2_000;
+const searchBatch = 8;
 
 export class Music extends EventEmitter<MusicEvents> {
   public readonly manager: Manager;
@@ -25,9 +33,11 @@ export class Music extends EventEmitter<MusicEvents> {
   readonly #leaveOnEmpty: boolean;
   readonly #emptyTimeout: number;
   readonly #players = new Map<string, Player>();
-  readonly #empty = new Map<string, ReturnType<typeof setTimeout>>();
-  readonly #voiceRecovery = new Map<string, ReturnType<typeof setTimeout>>();
-  readonly #voiceStates = new Map<string, VoiceState>();
+  readonly #timers = {
+    empty: new Map<string, Timer>(),
+    idle: new Map<string, Timer>(),
+    recovery: new Map<string, Timer>(),
+  };
   #offVoice?: () => void;
   #started = false;
 
@@ -39,44 +49,11 @@ export class Music extends EventEmitter<MusicEvents> {
     this.#runtime = runtime;
     this.#leaveOnEmpty = options.leaveOnEmpty ?? true;
     this.#emptyTimeout = options.emptyTimeout ?? 60_000;
-    if (
-      options.resumeTimeout !== undefined &&
-      (!Number.isFinite(options.resumeTimeout) || options.resumeTimeout < 0)
-    )
-      throw new TypeError("Music resume timeout cannot be negative.");
-    if (
-      options.reconnectDelay !== undefined &&
-      (!Number.isFinite(options.reconnectDelay) || options.reconnectDelay < 0)
-    )
-      throw new TypeError("Music reconnect delay cannot be negative.");
-    if (
-      options.reconnectAttempts !== undefined &&
-      (!Number.isInteger(options.reconnectAttempts) ||
-        options.reconnectAttempts < 1)
-    )
-      throw new TypeError("Music reconnect attempts must be at least one.");
+    checkOptions(options);
     this.manager = new Manager({
-      nodes: options.nodes.map((node) => {
-        const secure = node.secure ?? true;
-        const port = node.port ?? (secure ? 443 : 2333);
-        if (!node.host?.trim())
-          throw new TypeError("A NodeLink node requires a host.");
-        if (!node.password)
-          throw new TypeError("A NodeLink node requires a password.");
-        if (!Number.isInteger(port) || port < 1 || port > 65_535)
-          throw new TypeError(
-            "A NodeLink node port must be between 1 and 65535.",
-          );
-        return {
-          host: node.host,
-          password: node.password,
-          port,
-          secure,
-          identifier: node.name,
-        };
-      }),
+      nodes: options.nodes.map(readNode),
       options: {
-        clientName: "Kyro/0.1.0",
+        clientName: `Kyro/${version}`,
         ...(options.resumeTimeout === undefined
           ? {}
           : { resume: true, resumeTimeout: options.resumeTimeout }),
@@ -98,10 +75,7 @@ export class Music extends EventEmitter<MusicEvents> {
     return this.manager.readyNodes;
   }
   public voiceChannel(guildId: bigint, userId: bigint): string | undefined {
-    return (
-      this.#voiceStates.get(`${guildId}:${userId}`) ??
-      runtimeStats(this.#runtime.bot).voiceStates.get(guildId)?.get(userId)
-    )?.channelId?.toString();
+    return this.#voices.get(guildId)?.get(userId)?.channelId?.toString();
   }
 
   public start(): void {
@@ -117,10 +91,10 @@ export class Music extends EventEmitter<MusicEvents> {
     this.#connector.stop();
     this.#offVoice?.();
     this.#offVoice = undefined;
-    for (const timeout of this.#empty.values()) clearTimeout(timeout);
-    this.#empty.clear();
-    for (const timeout of this.#voiceRecovery.values()) clearTimeout(timeout);
-    this.#voiceRecovery.clear();
+    for (const timers of Object.values(this.#timers)) {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }
     await this.manager.players.destroyAll();
     for (const node of this.manager.nodes.nodes.values()) await node.destroy();
     this.#players.clear();
@@ -162,15 +136,12 @@ export class Music extends EventEmitter<MusicEvents> {
       result.loadType === "playlist"
         ? result.tracks
         : result.tracks.slice(0, 1);
-    const tracks: MoonTrack[] = [];
-    for (const value of found) {
-      const playable = await this.#search.playable(value, requester);
-      if (playable) tracks.push(playable);
-    }
+    const tracks = await this.#playable(found, requester);
     if (!tracks.length)
       throw new UserError("I could not find a playable version of that track.");
 
     const guildID = String(guild);
+    this.#cancel("idle", guildID);
     let raw = this.manager.players.get(guildID);
     if (!raw) {
       try {
@@ -199,6 +170,7 @@ export class Music extends EventEmitter<MusicEvents> {
       const playing = await raw.play();
       if (!playing) {
         void started.catch(() => undefined);
+        this.#leaveLater("idle", guildID);
         throw new UserError(
           "NodeLink rejected the playback request. Check the NodeLink logs for the voice or decoder error.",
         );
@@ -229,81 +201,104 @@ export class Music extends EventEmitter<MusicEvents> {
   }
 
   public async destroy(guildID: string): Promise<void> {
-    const timeout = this.#empty.get(guildID);
-    if (timeout) clearTimeout(timeout);
-    this.#empty.delete(guildID);
-    const recovery = this.#voiceRecovery.get(guildID);
-    if (recovery) clearTimeout(recovery);
-    this.#voiceRecovery.delete(guildID);
+    this.#cancel("empty", guildID);
+    this.#cancel("idle", guildID);
+    this.#cancel("recovery", guildID);
     this.#players.delete(guildID);
     await this.manager.players.destroy(guildID, "Kyro stopped the player.");
   }
 
+  get #voices(): ReadonlyMap<bigint, ReadonlyMap<bigint, VoiceState>> {
+    return runtimeStats(this.#runtime.bot).voiceStates;
+  }
+
   readonly #voiceState = (state: VoiceState): void => {
-    const key = `${state.guildId}:${state.userId}`;
-    if (state.channelId) this.#voiceStates.set(key, state);
-    else this.#voiceStates.delete(key);
     const guildID = String(state.guildId);
     const player = this.manager.players.get(guildID);
     if (!player) return;
-    if (state.userId === this.#runtime.bot.id) {
-      const pending = this.#voiceRecovery.get(guildID);
-      if (state.channelId) {
-        if (pending) clearTimeout(pending);
-        this.#voiceRecovery.delete(guildID);
-      } else if (!pending) {
-        this.#voiceRecovery.set(
-          guildID,
-          setTimeout(() => {
-            this.#voiceRecovery.delete(guildID);
-            const current = this.manager.players.get(guildID);
-            if (
-              !current ||
-              botInVoice(
-                runtimeStats(this.#runtime.bot).voiceStates,
-                state.guildId,
-                this.#runtime.bot.id,
-              )
-            )
-              return;
-            log.warn(
-              `Music voice connection in guild "${guildID}" was lost; requesting recovery.`,
-            );
-            this.emit("recoveryFailed", guildID);
-          }, 2_000),
-        );
-      }
-      return;
-    }
+    if (state.userId === this.#runtime.bot.id) return this.#botMoved(state);
     if (!this.#leaveOnEmpty) return;
-    const voices =
-      runtimeStats(this.#runtime.bot)
-        .voiceStates.get(state.guildId)
-        ?.values() ?? this.#voiceStates.values();
-    const occupied = voiceChannelOccupied(
-      voices,
-      state.guildId,
-      player.voiceChannelId,
-      this.#runtime.bot.id,
-    );
-    if (occupied) {
-      const timeout = this.#empty.get(guildID);
-      if (timeout) clearTimeout(timeout);
-      this.#empty.delete(guildID);
-      return;
-    }
-    this.#schedule(guildID);
+    if (this.#occupied(guildID)) this.#cancel("empty", guildID);
+    else this.#leaveLater("empty", guildID);
   };
 
-  #schedule(guildID: string): void {
-    if (this.#empty.has(guildID)) return;
-    this.#empty.set(
+  #occupied(guildID: string): boolean {
+    const guildId = BigInt(guildID);
+    const channelId = this.manager.players.get(guildID)?.voiceChannelId;
+    return (
+      channelId !== undefined &&
+      voiceChannelOccupied(
+        this.#voices.get(guildId)?.values() ?? [],
+        guildId,
+        channelId,
+        this.#runtime.bot.id,
+      )
+    );
+  }
+
+  #botMoved(state: VoiceState): void {
+    const guildID = String(state.guildId);
+    if (state.channelId) {
+      this.#cancel("recovery", guildID);
+      return;
+    }
+    this.#later("recovery", guildID, recoveryDelay, () => {
+      const lost =
+        this.manager.players.has(guildID) &&
+        !botInVoice(this.#voices, state.guildId, this.#runtime.bot.id);
+      if (!lost) return;
+      log.warn(
+        `Music voice connection in guild "${guildID}" was lost; requesting recovery.`,
+      );
+      this.emit("recoveryFailed", guildID);
+    });
+  }
+
+  #leaveLater(kind: "empty" | "idle", guildID: string): void {
+    this.#later(kind, guildID, this.#emptyTimeout, () => {
+      if (kind === "empty" && this.#occupied(guildID)) return;
+      void this.destroy(guildID).catch((error) =>
+        log.error(`Music player in guild "${guildID}" did not stop.`, error),
+      );
+    });
+  }
+
+  #later(
+    kind: TimerKind,
+    guildID: string,
+    delay: number,
+    run: () => void,
+  ): void {
+    const timers = this.#timers[kind];
+    if (timers.has(guildID)) return;
+    timers.set(
       guildID,
       setTimeout(() => {
-        this.#empty.delete(guildID);
-        void this.destroy(guildID);
-      }, this.#emptyTimeout),
+        timers.delete(guildID);
+        run();
+      }, delay),
     );
+  }
+
+  #cancel(kind: TimerKind, guildID: string): void {
+    clearTimeout(this.#timers[kind].get(guildID));
+    this.#timers[kind].delete(guildID);
+  }
+
+  async #playable(
+    found: readonly MoonTrack[],
+    requester?: string,
+  ): Promise<MoonTrack[]> {
+    const tracks: MoonTrack[] = [];
+    for (let index = 0; index < found.length; index += searchBatch) {
+      const batch = await Promise.all(
+        found
+          .slice(index, index + searchBatch)
+          .map((value) => this.#search.playable(value, requester)),
+      );
+      tracks.push(...batch.filter((value) => value !== null));
+    }
+    return tracks;
   }
 
   #trackStart(guildID: string, timeout = 15_000): Promise<void> {
@@ -340,9 +335,10 @@ export class Music extends EventEmitter<MusicEvents> {
       log.warn(`Music player in guild "${player.guildId}" did not recover.`);
       this.emit("recoveryFailed", player.guildId);
     });
-    this.manager.on("trackStart", (player, value) =>
-      this.emit("trackStart", player.guildId, track(value)),
-    );
+    this.manager.on("trackStart", (player, value) => {
+      this.#cancel("idle", player.guildId);
+      this.emit("trackStart", player.guildId, track(value));
+    });
     this.manager.on("trackEnd", (player, value, reason) =>
       this.emit("trackEnd", player.guildId, track(value), reason),
     );
@@ -355,7 +351,7 @@ export class Music extends EventEmitter<MusicEvents> {
     });
     this.manager.on("queueEnd", (player) => {
       this.emit("empty", player.guildId);
-      this.#schedule(player.guildId);
+      this.#leaveLater("idle", player.guildId);
     });
     this.manager.on("playerDestroy", (player, reason) => {
       this.#players.delete(player.guildId);
@@ -367,6 +363,29 @@ export class Music extends EventEmitter<MusicEvents> {
       this.emit("playerLost", player.guildId, message);
     });
   }
+}
+
+function checkOptions(options: MusicOptions): void {
+  const {
+    resumeTimeout = 0,
+    reconnectDelay = 0,
+    reconnectAttempts = 1,
+  } = options;
+  if (!(resumeTimeout >= 0))
+    throw new TypeError("Music resume timeout cannot be negative.");
+  if (!(reconnectDelay >= 0))
+    throw new TypeError("Music reconnect delay cannot be negative.");
+  if (!Number.isInteger(reconnectAttempts) || reconnectAttempts < 1)
+    throw new TypeError("Music reconnect attempts must be at least one.");
+}
+
+function readNode({ host, name, password, port, secure = true }: NodeOptions) {
+  const number = port ?? (secure ? 443 : 2333);
+  if (!host?.trim()) throw new TypeError("A NodeLink node requires a host.");
+  if (!password) throw new TypeError("A NodeLink node requires a password.");
+  if (!Number.isInteger(number) || number < 1 || number > 65_535)
+    throw new TypeError("A NodeLink node port must be between 1 and 65535.");
+  return { host, password, port: number, secure, identifier: name };
 }
 
 export function voiceChannelOccupied(

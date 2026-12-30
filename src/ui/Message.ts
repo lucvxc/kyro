@@ -39,10 +39,12 @@ export function messageOptions(
   return {
     components: [value.toJSON() as never],
     flags: ephemeral ? 32_768 | MessageFlags.Ephemeral : 32_768,
-    files: value.files.map((file) => ({
-      blob: new Blob([readFileSync(file.attachment)]),
-      name: file.name,
-    })),
+    files: value.files.length
+      ? value.files.map((file) => ({
+          blob: new Blob([readFileSync(file.attachment)]),
+          name: file.name,
+        }))
+      : undefined,
     allowedMentions,
   };
 }

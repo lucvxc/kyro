@@ -3,10 +3,13 @@ import {
   type Attachment,
   type InteractionCallbackData,
 } from "discordeno";
-import type { ComponentInput, ComponentReply } from "./Cmp.ts";
-import { messageOptions } from "../ui/Message.ts";
-import type { MessagePolicy } from "../ui/Message.ts";
+import { messageOptions, type MessagePolicy } from "../ui/Message.ts";
 import { Services, type ServiceToken } from "../core/Services.ts";
+import {
+  isComponentInteraction,
+  type ComponentInput,
+  type ComponentReply,
+} from "./Cmp.ts";
 
 export class ComponentContext {
   public readonly client;
@@ -33,84 +36,82 @@ export class ComponentContext {
     return this.interaction.data?.values?.map(String) ?? [];
   }
   public field(name: string): string | null {
-    return this.valuesFor(name)[0] ?? null;
+    return this.#valuesFor(name)[0] ?? null;
   }
   public strings(name: string): readonly string[] {
-    return this.valuesFor(name);
+    return this.#valuesFor(name);
   }
   public channelIds(name: string): readonly string[] {
-    return this.valuesFor(name);
+    return this.#valuesFor(name);
   }
   public files(name: string): readonly Attachment[] {
     const resolved = this.interaction.data?.resolved?.attachments;
-    return this.valuesFor(name).flatMap((id) => {
+    return this.#valuesFor(name).flatMap((id) => {
       const file = resolved?.get(BigInt(id));
       return file ? [file] : [];
     });
   }
-  public showModal(modal: InteractionCallbackData): Promise<void> {
+  public get waiting(): boolean {
+    return !this.interaction.acknowledged || this.#deferredReply;
+  }
+  public async showModal(modal: InteractionCallbackData): Promise<void> {
     if (this.interaction.type !== InteractionTypes.MessageComponent)
       throw new Error("Only buttons and selects can show modals.");
-    return this.interaction.respond(modal).then(() => undefined);
+    await this.interaction.respond(modal);
   }
-  public reply(content: ComponentReply): Promise<void> {
-    if (this.#deferredReply) {
-      this.#deferredReply = false;
-      return this.interaction
-        .edit(messageOptions(content, false, this.messagePolicy))
-        .then(() => undefined);
-    }
-    return this.interaction
-      .respond(messageOptions(content, false, this.messagePolicy))
-      .then(() => undefined);
+  public async reply(content: ComponentReply): Promise<void> {
+    if (!this.#deferredReply) return this.#respond(content);
+    this.#deferredReply = false;
+    await this.interaction.edit(
+      messageOptions(content, false, this.messagePolicy),
+    );
   }
   public private(content: ComponentReply): Promise<void> {
-    return this.interaction
-      .respond(messageOptions(content, true, this.messagePolicy))
-      .then(() => undefined);
+    return this.#respond(content, true);
   }
-  public update(content: ComponentReply): Promise<void> {
-    if (this.interaction.type !== InteractionTypes.MessageComponent)
-      throw new Error("Only buttons and selects can update their message.");
-    return this.interaction
-      .edit(messageOptions(content, false, this.messagePolicy))
-      .then(() => undefined);
+  public fail(message: string): Promise<void> {
+    return this.#deferredReply ? this.reply(message) : this.private(message);
   }
-  public defer(): Promise<void> {
-    return this.interaction.deferEdit().then(() => undefined);
+  public async update(content: ComponentReply): Promise<void> {
+    if (!isComponentInteraction(this.interaction))
+      throw new Error("Only components and modals can update their message.");
+    await this.interaction.edit(
+      messageOptions(content, false, this.messagePolicy),
+    );
   }
-  public deferReply(privateResponse = false): Promise<void> {
+  public async defer(): Promise<void> {
+    await this.interaction.deferEdit();
+  }
+  public async deferReply(privateResponse = false): Promise<void> {
+    await this.interaction.defer(privateResponse);
     this.#deferredReply = true;
-    return this.interaction.defer(privateResponse).then(() => undefined);
   }
   public followUp(
     content: ComponentReply,
     privateResponse = false,
   ): Promise<void> {
-    return this.interaction
-      .respond(messageOptions(content, privateResponse, this.messagePolicy))
-      .then(() => undefined);
+    return this.#respond(content, privateResponse);
   }
-  public deleteReply(messageId?: bigint): Promise<void> {
-    return this.interaction.delete(messageId);
+  public async deleteReply(messageId?: bigint): Promise<void> {
+    await this.interaction.delete(messageId);
   }
   public service<T>(token: ServiceToken<T>): T {
     return this.services.get(token);
   }
 
-  private valuesFor(name: string): string[] {
-    for (const row of this.interaction.data?.components ?? []) {
-      for (const component of componentChildren(
-        row as unknown as ComponentData,
-      )) {
-        if (component.customId === name)
-          return (
-            component.values ??
-            (component.value === undefined ? [] : [component.value])
-          ).map(String);
-      }
-    }
-    return [];
+  async #respond(content: ComponentReply, ephemeral = false): Promise<void> {
+    this.#deferredReply = false;
+    await this.interaction.respond(
+      messageOptions(content, ephemeral, this.messagePolicy),
+    );
+  }
+
+  #valuesFor(name: string): string[] {
+    const rows = (this.interaction.data?.components ?? []) as ComponentData[];
+    const field = rows
+      .flatMap(componentChildren)
+      .find((component) => component.customId === name);
+    return (field?.values ?? [field?.value ?? []].flat()).map(String);
   }
 }
 
@@ -121,13 +122,10 @@ interface ComponentData {
   component?: ComponentData;
   components?: (ComponentData | undefined)[];
 }
-function componentChildren(
-  component: ComponentData | undefined,
-): ComponentData[] {
-  if (!component) return [];
+function componentChildren(component: ComponentData): ComponentData[] {
   const children = [
     ...(component.components ?? []),
-    ...(component.component ? [component.component] : []),
-  ];
+    component.component,
+  ].filter((child) => child !== undefined);
   return children.length ? children.flatMap(componentChildren) : [component];
 }

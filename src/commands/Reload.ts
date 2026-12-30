@@ -1,15 +1,15 @@
-import { cmd } from "./Cmd.ts";
 import type { Kyro } from "../Kyro.ts";
+import { cmd, type Cmd } from "./Cmd.ts";
 
-export function reload(kyro: Kyro): ReturnType<typeof cmd> {
+export function reload(kyro: Kyro): Cmd {
   return cmd({
     name: "kyro reload",
     description: "Reload Kyro files",
     aliases: ["ky reload"],
     type: "message",
     meta: { help: false },
+    middleware: [kyro.ownerOnly],
     run: async (ctx) => {
-      if (!kyro.ownerIDs.includes(String(ctx.author.id))) return;
       await kyro.reload();
       await ctx.reply("Kyro reloaded successfully.");
     },

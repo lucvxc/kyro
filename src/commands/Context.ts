@@ -1,7 +1,8 @@
 import {
   ApplicationCommandOptionTypes,
-  type Channel,
   type Attachment,
+  type Channel,
+  type Guild,
   type InteractionCallbackData,
   type Role,
   type User,
@@ -9,7 +10,9 @@ import {
 
 import type { ArgType } from "./Arg.ts";
 import type { Entry } from "./Cmd.ts";
-import { parse } from "./Parser.ts";
+import { parse, type Parsed } from "./Parser.ts";
+import { commandPath } from "./Path.ts";
+import { Words } from "./Words.ts";
 import { UserError } from "./Errors.ts";
 import { Catalog } from "./Catalog.ts";
 import {
@@ -38,83 +41,75 @@ export type Source = "slash" | "message";
 export type Input = Interaction | Message;
 export type Reply = MessageContent;
 
+export interface ContextOptions {
+  source: Source;
+  input: Input;
+  command: Entry;
+  bot: DiscordBot;
+  words?: Words;
+  users?: readonly User[];
+  commands?: Catalog;
+  prefix?: string;
+  services?: Services;
+  signal?: AbortSignal;
+  messagePolicy?: MessagePolicy;
+}
+
 export class Context {
+  public readonly source: Source;
+  public readonly input: Input;
+  public readonly command: Entry;
   public readonly client: DiscordBot;
+  public readonly raw: readonly string[];
+  public readonly commands: Catalog;
+  public readonly prefix: string;
+  public readonly services: Services;
+  public readonly signal: AbortSignal;
+  public readonly messagePolicy: MessagePolicy;
   public readonly issue: string | undefined;
-  readonly #entry: Entry;
   readonly #values: ReadonlyMap<string, unknown>;
   #response: Message | undefined;
   #mod?: Moderation;
   #server?: Server;
   #stats?: Stats;
-  #deferred = false;
+  #deferral: Promise<void> | undefined;
 
-  public constructor(
-    public readonly source: Source,
-    public readonly input: Input,
-    entry: Entry,
-    public readonly raw: readonly string[] = [],
-    public readonly commands: Catalog = new Catalog([]),
-    public readonly prefix = "/",
-    bot?: DiscordBot,
-    public readonly services: Services = new Services(),
-    public readonly signal: AbortSignal = new AbortController().signal,
-    public readonly messagePolicy: MessagePolicy = {},
-  ) {
-    this.client =
-      source === "slash" ? (input as Interaction).bot : requireBot(bot);
-    this.#entry = entry;
-    if (source === "message") {
-      const message = input as Message;
-      const guild = message.guildId
-        ? runtimeStats(this.client).guildObjects.get(message.guildId)
-        : undefined;
-      const mentioned = message.mentions ?? [];
-      const parsed = parse(entry.args, raw, {
-        user: (value) => findUser(guild, value, [message.author, ...mentioned]),
-        role: (value) => (guild ? findRole(guild, value) : undefined),
-        channel: (value) => (guild ? findChannel(guild, value) : undefined),
-      });
-      this.#values = parsed.values;
-      this.issue = parsed.issue;
-    } else {
-      this.#values = interactionValues(input as Interaction);
-      this.issue = undefined;
-    }
+  public constructor(options: ContextOptions) {
+    const words = options.words ?? new Words("");
+    this.source = options.source;
+    this.input = options.input;
+    this.command = options.command;
+    this.client = options.bot;
+    this.raw = words.values;
+    this.commands = options.commands ?? new Catalog([]);
+    this.prefix = options.prefix ?? "/";
+    this.services = options.services ?? new Services();
+    this.signal = options.signal ?? new AbortController().signal;
+    this.messagePolicy = options.messagePolicy ?? {};
+
+    const parsed = this.message
+      ? this.#parse(this.message, words, options.users ?? [])
+      : { values: interactionValues(this.input as Interaction) };
+    this.#values = parsed.values;
+    this.issue = parsed.issue;
   }
 
   public get author(): User {
-    return this.source === "slash"
-      ? (this.input as Interaction).user
-      : (this.input as Message).author;
-  }
-
-  public get command(): Entry {
-    return this.#entry;
+    return this.message?.author ?? (this.input as Interaction).user;
   }
 
   public get guild(): GuildWithStats | null {
-    const guildId = this.guildId;
-    const cached = guildId
-      ? runtimeStats(this.client).guildObjects.get(guildId)
-      : undefined;
     const guild =
-      cached ??
-      (this.source === "slash" ? (this.input as Interaction).guild : undefined);
+      this.#cachedGuild ?? (this.interaction?.guild as Guild | undefined);
     return guild ? withStats(guild) : null;
   }
 
   public get guildId(): bigint | undefined {
-    return this.source === "slash"
-      ? (this.input as Interaction).guildId
-      : (this.input as Message).guildId;
+    return this.input.guildId;
   }
 
   public get channelId(): bigint {
-    const id =
-      this.source === "slash"
-        ? (this.input as Interaction).channelId
-        : (this.input as Message).channelId;
+    const id = this.input.channelId;
     if (!id) throw new UserError("This interaction has no channel.");
     return id;
   }
@@ -188,87 +183,99 @@ export class Context {
   public roleStats(name: string): RoleStats {
     const role = this.role(name);
     if (!role) throw new UserError("I could not find that role.");
-    return new RoleStats(role);
+    const members = [...(this.#cachedGuild?.members?.values() ?? [])];
+    return new RoleStats(
+      role,
+      members.filter((member) => member.roles.includes(role.id)).length,
+    );
   }
   public async userStats(name: string): Promise<UserStats> {
     const selected = this.user(name) ?? this.author;
     const user = await this.client.helpers
       .getUser(selected.id)
       .catch(() => selected);
-    const member = this.guildId
-      ? await this.client.helpers
-          .getMember(this.guildId, user.id)
-          .catch(() => null)
-      : null;
-    return new UserStats(user, member);
+    return this.#userStats(user);
   }
   public async ownerStats(): Promise<UserStats> {
     if (!this.guildId)
       throw new UserError("This command can only be used in a server.");
-    const guild = await this.client.helpers.getGuild(this.guildId);
-    const user = await this.client.helpers.getUser(guild.ownerId);
-    const member = await this.client.helpers
-      .getMember(this.guildId, user.id)
-      .catch(() => null);
-    return new UserStats(user, member);
+    const { ownerId } =
+      this.#cachedGuild ?? (await this.client.helpers.getGuild(this.guildId));
+    return this.#userStats(await this.client.helpers.getUser(ownerId));
   }
 
   public async reply(content: Reply): Promise<void> {
     const options = messageOptions(content, false, this.messagePolicy);
-    if (this.source === "message") {
+    if (this.message) {
       this.#response = await this.client.helpers.sendMessage(this.channelId, {
         ...options,
         messageReference: {
-          messageId: (this.input as Message).id,
+          messageId: this.message.id,
           failIfNotExists: false,
         },
       });
       return;
     }
-    const response = this.#deferred
-      ? await (this.input as Interaction).edit(options)
-      : await (this.input as Interaction).respond(options);
-    this.#deferred = false;
-    if (response && "id" in response) this.#response = response as Message;
+    const interaction = this.input as Interaction;
+    const deferral = this.#deferral;
+    await deferral;
+    this.#remember(
+      await (deferral
+        ? interaction.edit(options)
+        : interaction.respond(options)),
+    );
+    this.#deferral = undefined;
   }
 
   public async defer(privateResponse = false): Promise<void> {
-    if (!this.interaction)
-      throw new Error("Only interaction commands can be deferred.");
-    if (!this.interaction.acknowledged)
-      await this.interaction.defer(privateResponse);
-    this.#deferred = true;
+    const interaction = this.#requireInteraction("commands can be deferred");
+    if (!interaction.acknowledged)
+      this.#deferral = interaction.defer(privateResponse).then(() => undefined);
+    else this.#deferral ??= Promise.resolve();
+    await this.#deferral;
   }
 
   public deferPrivate(): Promise<void> {
     return this.defer(true);
   }
 
-  public async editReply(content: Reply): Promise<void> {
-    if (!this.interaction)
-      throw new Error("Only interaction responses can be edited.");
-    const response = await this.interaction.edit(
-      messageOptions(content, false, this.messagePolicy),
+  public get waiting(): boolean {
+    return Boolean(
+      this.interaction && (!this.interaction.acknowledged || this.#deferral),
     );
-    if (response && "id" in response) this.#response = response as Message;
+  }
+
+  public async editReply(content: Reply): Promise<void> {
+    const interaction = this.#requireInteraction("responses can be edited");
+    await this.#deferral;
+    this.#remember(
+      await interaction.edit(
+        messageOptions(content, false, this.messagePolicy),
+      ),
+    );
+    this.#deferral = undefined;
   }
 
   public async followUp(
     content: Reply,
     privateResponse = false,
   ): Promise<void> {
-    if (!this.interaction)
-      throw new Error("Only interactions can receive follow-up responses.");
-    const response = await this.interaction.respond(
-      messageOptions(content, privateResponse, this.messagePolicy),
+    const interaction = this.#requireInteraction(
+      "responses can have follow-ups",
     );
-    if (response && "id" in response) this.#response = response as Message;
+    await this.#deferral;
+    this.#remember(
+      await interaction.respond(
+        messageOptions(content, privateResponse, this.messagePolicy),
+      ),
+    );
+    this.#deferral = undefined;
   }
 
   public async deleteReply(messageId?: bigint): Promise<void> {
-    if (!this.interaction)
-      throw new Error("Only interaction responses can be deleted.");
-    await this.interaction.delete(messageId);
+    await this.#requireInteraction("responses can be deleted").delete(
+      messageId,
+    );
   }
 
   public service<T>(token: ServiceToken<T>): T {
@@ -283,17 +290,51 @@ export class Context {
   }
 
   public async showModal(modal: InteractionCallbackData): Promise<void> {
-    if (!this.interaction)
-      throw new Error("Modals can only be opened from slash commands.");
-    await this.interaction.respond(modal);
+    await this.#requireInteraction("commands can open modals").respond(modal);
   }
 
   public get response(): Message | undefined {
     return this.#response;
   }
 
+  get #cachedGuild(): Guild | undefined {
+    return this.guildId
+      ? runtimeStats(this.client).guildObjects.get(this.guildId)
+      : undefined;
+  }
+
+  #parse(message: Message, words: Words, users: readonly User[]): Parsed {
+    const guild = this.#cachedGuild;
+    const known = [message.author, ...(message.mentions ?? []), ...users];
+    return parse(this.command.args, words, {
+      user: (value) => findUser(guild, value, known),
+      role: (value) => guild && findRole(guild, value),
+      channel: (value) => guild && findChannel(guild, value),
+      attachments: message.attachments,
+    });
+  }
+
+  async #userStats(user: User): Promise<UserStats> {
+    const member = this.guildId
+      ? await this.client.helpers
+          .getMember(this.guildId, user.id)
+          .catch(() => null)
+      : null;
+    return new UserStats(user, member, this.#cachedGuild);
+  }
+
+  #remember(response: unknown): void {
+    if (response && typeof response === "object" && "id" in response)
+      this.#response = response as Message;
+  }
+
+  #requireInteraction(action: string): Interaction {
+    if (!this.interaction) throw new Error(`Only interaction ${action}.`);
+    return this.interaction;
+  }
+
   #value(name: string, type: ArgType): unknown {
-    const arg = this.#entry.args?.[name];
+    const arg = this.command.args?.[name];
     if (!arg) throw new Error(`Argument "${name}" is not defined.`);
     if (arg.type !== type)
       throw new TypeError(`Argument "${name}" is ${arg.type}, not ${type}.`);
@@ -301,47 +342,22 @@ export class Context {
   }
 }
 
-function requireBot(bot?: DiscordBot): DiscordBot {
-  if (!bot) throw new Error("Message command contexts require a Discord bot.");
-  return bot;
-}
-
 function interactionValues(
   interaction: Interaction,
 ): ReadonlyMap<string, unknown> {
-  const values = new Map<string, unknown>();
-  let options = interaction.data?.options ?? [];
-  while (
-    options[0] &&
-    (options[0].type === ApplicationCommandOptionTypes.SubCommand ||
-      options[0].type === ApplicationCommandOptionTypes.SubCommandGroup)
-  ) {
-    options = options[0].options ?? [];
-  }
+  const { options } = commandPath(interaction.data);
   const resolved = interaction.data?.resolved;
-  for (const option of options) {
-    const value = option.value;
-    if (option.type === ApplicationCommandOptionTypes.User && value != null)
-      values.set(option.name, resolved?.users?.get(BigInt(value)) ?? null);
-    else if (
-      option.type === ApplicationCommandOptionTypes.Role &&
-      value != null
-    )
-      values.set(option.name, resolved?.roles?.get(BigInt(value)) ?? null);
-    else if (
-      option.type === ApplicationCommandOptionTypes.Channel &&
-      value != null
-    )
-      values.set(option.name, resolved?.channels?.get(BigInt(value)) ?? null);
-    else if (
-      option.type === ApplicationCommandOptionTypes.Attachment &&
-      value != null
-    )
-      values.set(
-        option.name,
-        resolved?.attachments?.get(BigInt(value)) ?? null,
-      );
-    else values.set(option.name, value);
-  }
-  return values;
+  const collections = {
+    [ApplicationCommandOptionTypes.User]: resolved?.users,
+    [ApplicationCommandOptionTypes.Role]: resolved?.roles,
+    [ApplicationCommandOptionTypes.Channel]: resolved?.channels,
+    [ApplicationCommandOptionTypes.Attachment]: resolved?.attachments,
+  };
+  return new Map<string, unknown>(
+    options.map(({ name, type, value }): [string, unknown] => {
+      if (!(type in collections) || value == null) return [name, value];
+      const collection = collections[type as keyof typeof collections];
+      return [name, collection?.get(BigInt(value)) ?? null];
+    }),
+  );
 }

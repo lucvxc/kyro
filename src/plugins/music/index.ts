@@ -1,6 +1,7 @@
 import type { DiscordBot } from "../../core/Discord.ts";
 
 import type { Kyro } from "../../Kyro.ts";
+import { version } from "../../core/Version.ts";
 import { plugin, type Plugin } from "../Plugin.ts";
 import { Music } from "./Music.ts";
 import type { MusicOptions } from "./Types.ts";
@@ -12,7 +13,7 @@ export function nodelink(options: MusicOptions): Plugin {
 
   return plugin({
     name: "nodelink",
-    version: "0.1.0",
+    version,
     setup(kyro: Kyro) {
       music = new Music(kyro.runtime, options);
       active.set(kyro.client, music);

@@ -1,79 +1,70 @@
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { inspect, promisify } from "node:util";
 import { runInNewContext } from "node:vm";
-import { cmd } from "../commands/Cmd.ts";
+import { sql } from "drizzle-orm";
+import type { Cmd } from "../commands/Cmd.ts";
+import type { Context } from "../commands/Context.ts";
 import { UserError } from "../commands/Errors.ts";
-import { embed } from "../ui/Embed.ts";
-import { container } from "../ui/Container.ts";
-import { plugin } from "./Plugin.ts";
 import { log } from "../core/Log.ts";
+import { version } from "../core/Version.ts";
+import type { Kyro } from "../Kyro.ts";
+import { container } from "../ui/Container.ts";
+import { embed } from "../ui/Embed.ts";
+import { plugin } from "./Plugin.ts";
+
+type Tool = Pick<Cmd, "name" | "description" | "args" | "run">;
 
 const exec = promisify(execFile);
 
 export const jsk = plugin({
   name: "jishaku",
-  version: "0.1.0",
+  version,
   setup(kyro) {
-    const owner = (ctx: { author: { id: string | bigint } }): boolean =>
-      kyro.ownerIDs.includes(String(ctx.author.id));
-    const guard = (ctx: { author: { id: string | bigint } }): boolean =>
-      owner(ctx);
-    const add = (command: Parameters<typeof cmd>[0]) =>
-      kyro.command(
-        cmd({
-          ...command,
-          meta: { ...command.meta, help: false },
-        }),
-      );
+    for (const tool of tools(kyro))
+      kyro.command({
+        ...tool,
+        type: "message",
+        meta: { help: false },
+        middleware: [kyro.ownerOnly],
+      });
+  },
+});
 
-    add({
+function tools(kyro: Kyro): Tool[] {
+  return [
+    {
       name: "jsk",
       description: "Show Jishaku tools",
-      type: "message",
       run: (ctx) => {
-        if (!guard(ctx)) return;
         const commands = kyro.commands.catalog.subs("jsk");
+        const list = commands.map(
+          (command) =>
+            `**${ctx.prefix}${command.name}**\n-# ${command.description}`,
+        );
         return ctx.reply(
           container()
             .accent("#5865F2")
             .text(`## Jishaku\n-# ${commands.length} owner tools available`)
             .separator()
-            .text(
-              commands
-                .map(
-                  (command) =>
-                    `**${ctx.prefix}${command.name}**\n-# ${command.description}`,
-                )
-                .join("\n\n"),
-            ),
+            .text(list.join("\n\n")),
         );
       },
-    });
-    add({
+    },
+    {
       name: "jsk ping",
       description: "Show latency",
-      type: "message",
-      run: (ctx) => {
-        if (!guard(ctx)) return;
-        return ctx.reply(`WebSocket: **${ctx.stats.ping}ms**`);
-      },
-    });
-    add({
+      run: (ctx) => ctx.reply(`WebSocket: **${ctx.stats.ping}ms**`),
+    },
+    {
       name: "jsk uptime",
       description: "Show uptime",
-      type: "message",
-      run: (ctx) => {
-        if (!guard(ctx)) return;
-        return ctx.reply(`Uptime: **${format(ctx.stats.uptime)}**`);
-      },
-    });
-    add({
+      run: (ctx) => ctx.reply(`Uptime: **${uptime(ctx.stats.uptime)}**`),
+    },
+    {
       name: "jsk stats",
       description: "Show bot statistics",
-      type: "message",
-      run: (ctx) => {
-        if (!guard(ctx)) return;
-        return ctx.reply(
+      run: (ctx) =>
+        ctx.reply(
           embed()
             .title("Kyro Stats")
             .color("#5865F2")
@@ -81,45 +72,36 @@ export const jsk = plugin({
             .field("Users", String(ctx.stats.users), true)
             .field("Commands", String(kyro.commands.size), true)
             .field("WebSocket", `${ctx.stats.ping}ms`, true)
-            .field("Uptime", format(ctx.stats.uptime), true),
-        );
-      },
-    });
-    add({
+            .field("Uptime", uptime(ctx.stats.uptime), true),
+        ),
+    },
+    {
       name: "jsk debug",
       description: "Show debug information",
-      type: "message",
-      run: (ctx) => {
-        if (!guard(ctx)) return;
-        return ctx.reply(
+      run: (ctx) =>
+        ctx.reply(
           `Kyro **${kyro.version}**\nCommands: **${kyro.commands.size}**\nErrors: **${log.errors}**`,
-        );
-      },
-    });
-    add({
+        ),
+    },
+    {
       name: "jsk reload",
       description: "Reload Kyro files",
-      type: "message",
       run: async (ctx) => {
-        if (!guard(ctx)) return;
         await kyro.reload();
         await ctx.reply("Reloaded successfully.");
       },
-    });
-    add({
+    },
+    {
       name: "jsk shutdown",
       description: "Stop the bot",
-      type: "message",
       run: async (ctx) => {
-        if (!guard(ctx)) return;
         await ctx.reply("Shutting down.");
-        await kyro.stop();
+        void kyro.stop().catch((error) => log.error("Shutdown failed.", error));
       },
-    });
-    add({
+    },
+    {
       name: "jsk eval",
       description: "Evaluate JavaScript",
-      type: "message",
       args: {
         code: {
           type: "string",
@@ -127,74 +109,83 @@ export const jsk = plugin({
           description: "JavaScript code",
         },
       },
-      run: async (ctx) => {
-        if (!guard(ctx)) return;
-        const code = ctx.string("code")!;
-        try {
-          const result = await runInNewContext(
-            code,
-            { kyro, client: kyro.client },
-            { timeout: 2_000 },
-          );
-          await ctx.reply(formatOutput(result));
-        } catch (error) {
-          await ctx.reply(`Error: ${String(error)}`);
-        }
-      },
-    });
-    add({
+      run: (ctx) =>
+        show(ctx, kyro, () =>
+          evaluate(readCode(ctx.string("code")!), {
+            kyro,
+            ctx,
+            client: kyro.client,
+          }),
+        ),
+    },
+    {
       name: "jsk exec",
-      description: "Run a Node process",
-      type: "message",
+      description: "Run a program",
       args: {
         file: { type: "string", required: true, description: "Executable" },
         args: { type: "string", description: "Arguments" },
       },
-      run: async (ctx) => {
-        if (!guard(ctx)) return;
-        try {
-          const result = await exec(
-            ctx.string("file")!,
-            (ctx.string("args") ?? "").split(/\s+/).filter(Boolean),
-            { timeout: 5_000, maxBuffer: 32_000 },
-          );
-          await ctx.reply(formatOutput(result.stdout || result.stderr));
-        } catch (error) {
-          await ctx.reply(`Error: ${String(error)}`);
-        }
-      },
-    });
-    add({
+      run: (ctx) =>
+        show(ctx, kyro, async () => {
+          const args = (ctx.string("args") ?? "").split(/\s+/).filter(Boolean);
+          const { stdout, stderr } = await exec(ctx.string("file")!, args, {
+            timeout: 5_000,
+            maxBuffer: 1_048_576,
+          });
+          return stdout || stderr;
+        }),
+    },
+    {
       name: "jsk sql",
       description: "Run a SQL query",
-      type: "message",
       args: {
         query: { type: "string", required: true, description: "SQL query" },
       },
-      run: async (ctx) => {
-        if (!guard(ctx)) return;
-        if (!kyro.db) throw new UserError("No Drizzle database is configured.");
-        try {
-          const { sql } = await import("drizzle-orm");
-          const result = await kyro.db.db.execute(
-            sql.raw(ctx.string("query")!),
-          );
-          await ctx.reply(formatOutput(result));
-        } catch (error) {
-          await ctx.reply(`Error: ${String(error)}`);
-        }
+      run: (ctx) => {
+        const { db } = kyro;
+        if (!db) throw new UserError("No Drizzle database is configured.");
+        return show(ctx, kyro, () =>
+          db.db.execute(sql.raw(readCode(ctx.string("query")!))),
+        );
       },
-    });
-  },
-});
-
-function format(value: number | null): string {
-  if (value === null) return "Offline";
-  const seconds = Math.floor(value / 1_000);
-  return `${Math.floor(seconds / 3_600)}h ${Math.floor((seconds % 3_600) / 60)}m ${seconds % 60}s`;
+    },
+  ];
 }
-function formatOutput(value: unknown): string {
-  const text =
-    typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  return `\`\`\`\n${(text ?? "undefined").slice(0, 1_800)}\n\`\`\``;
+
+async function show(
+  ctx: Context,
+  kyro: Kyro,
+  work: () => unknown,
+): Promise<void> {
+  let result: unknown;
+  try {
+    result = await work();
+  } catch (error) {
+    result = `Error: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const text = typeof result === "string" ? result : inspect(result);
+  const safe = text
+    .replaceAll(kyro.client.rest.token, "[token]")
+    .replaceAll("```", "`\u200b``");
+  await ctx.reply(`\`\`\`\n${safe.slice(0, 1_800) || "No output"}\n\`\`\``);
+}
+
+function evaluate(code: string, values: Record<string, unknown>): unknown {
+  const options = { timeout: 2_000 };
+  const scope = { ...values, console, fetch, setTimeout, clearTimeout };
+  try {
+    return runInNewContext(`(async () => (${code}\n))()`, scope, options);
+  } catch (error) {
+    if ((error as Error).name !== "SyntaxError") throw error;
+    return runInNewContext(`(async () => {${code}\n})()`, scope, options);
+  }
+}
+
+function readCode(value: string): string {
+  return value.match(/^```(?:\w+\n)?([\s\S]*?)```$/)?.[1]?.trim() ?? value;
+}
+
+function uptime(value: number): string {
+  const seconds = Math.floor(value / 1_000);
+  return `${Math.floor(seconds / 3_600)}h ${Math.floor(seconds / 60) % 60}m ${seconds % 60}s`;
 }

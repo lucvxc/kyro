@@ -5,50 +5,88 @@ import {
   type Guild,
   type Member,
   type PermissionStrings,
+  type Role,
 } from "discordeno";
 import type { DiscordBot } from "../core/Discord.ts";
 
 export function missingPermissions(
   permissions: bigint | undefined,
   required: readonly PermissionStrings[],
-) {
+): PermissionStrings[] {
   if (permissions === undefined) return [...required];
-  if (has(permissions, "ADMINISTRATOR")) return [];
-  return required.filter((permission) => !has(permissions, permission));
+  return required.filter((permission) => !can(permissions, permission));
 }
 
 export async function getMemberPermissions(
   bot: DiscordBot,
   guildId: bigint,
-  channelId: bigint,
+  channelId: bigint | undefined,
   userId: bigint,
-  cachedGuild?: Guild | null,
+  cachedGuild?: Partial<Guild> | null,
   cachedMember?: Member,
-) {
-  let guild = cachedGuild;
-  if (!(guild as Partial<Guild> | null | undefined)?.roles)
-    guild = await bot.helpers.getGuild(guildId).catch(() => null);
+): Promise<bigint | undefined> {
+  const guild: Partial<Guild> | null = cachedGuild?.roles
+    ? cachedGuild
+    : await bot.helpers.getGuild(guildId).catch(() => null);
   if (!guild) return undefined;
   if (guild.ownerId === userId) return BitwisePermissionFlags.ADMINISTRATOR;
 
   const member =
     cachedMember ??
-    (guild as Partial<Guild>).members?.get(userId) ??
+    guild.members?.get(userId) ??
     (await bot.helpers.getMember(guildId, userId).catch(() => null));
   if (!member) return undefined;
 
-  const roles = (guild as Partial<Guild>).roles;
-  let permissions = roles?.get(guildId)?.permissions.bitfield ?? 0n;
-  for (const roleId of member.roles)
-    permissions |= roles?.get(roleId)?.permissions.bitfield ?? 0n;
-  if (has(permissions, "ADMINISTRATOR")) return permissions;
+  const permissions = rolePermissions(member, guild.roles, guildId);
+  if (!channelId || can(permissions, "ADMINISTRATOR")) return permissions;
 
   const channel =
-    (guild as Partial<Guild>).channels?.get(channelId) ??
+    guild.channels?.get(channelId) ??
     (await bot.helpers.getChannel(channelId).catch(() => null));
   return channel
     ? channelPermissions(permissions, channel, guildId, member)
     : permissions;
+}
+
+export function rolePermissions(
+  member: Member,
+  roles: ReadonlyMap<bigint, Role> | undefined,
+  guildId: bigint,
+): bigint {
+  return [guildId, ...member.roles].reduce(
+    (bits, id) => bits | (roles?.get(id)?.permissions.bitfield ?? 0n),
+    0n,
+  );
+}
+
+export function can(
+  permissions: bigint,
+  permission: PermissionStrings,
+): boolean {
+  return (
+    has(permissions, BitwisePermissionFlags.ADMINISTRATOR) ||
+    has(permissions, BitwisePermissionFlags[permission])
+  );
+}
+
+export function permissionError(
+  permissions: readonly string[],
+  bot = false,
+): string {
+  const names = permissions.map((name) => `**${permissionName(name)}**`);
+  const list = new Intl.ListFormat("en").format(names);
+  const noun = names.length === 1 ? "permission" : "permissions";
+  return bot
+    ? `I need the ${list} ${noun} to do that.`
+    : `You need the ${list} ${noun} to use this.`;
+}
+
+export function permissionName(value: string): string {
+  return value
+    .toLowerCase()
+    .split("_")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
 }
 
 function channelPermissions(
@@ -56,50 +94,32 @@ function channelPermissions(
   channel: Channel,
   guildId: bigint,
   member: Member,
-) {
-  let permissions = base;
-  const everyone = channel.permissionOverwrites.find(
-    (overwrite) =>
-      overwrite.type === OverwriteTypes.Role && overwrite.id === guildId,
+): bigint {
+  const overwrites = channel.permissionOverwrites ?? [];
+  const everyone = overwrites.filter(({ id }) => id === guildId);
+  const roles = overwrites.filter(
+    ({ id, type }) =>
+      type === OverwriteTypes.Role &&
+      id !== guildId &&
+      member.roles.includes(id),
   );
-  permissions = apply(permissions, everyone?.allow, everyone?.deny);
-
-  let allow = 0n;
-  let deny = 0n;
-  for (const overwrite of channel.permissionOverwrites) {
-    if (
-      overwrite.type !== OverwriteTypes.Role ||
-      !member.roles.includes(overwrite.id)
-    )
-      continue;
-    allow |= bits(overwrite.allow);
-    deny |= bits(overwrite.deny);
-  }
-  permissions = (permissions & ~deny) | allow;
-
-  const memberOverwrite = channel.permissionOverwrites.find(
-    (overwrite) =>
-      overwrite.type === OverwriteTypes.Member && overwrite.id === member.id,
+  const own = overwrites.filter(
+    ({ id, type }) => type === OverwriteTypes.Member && id === member.id,
   );
-  return apply(permissions, memberOverwrite?.allow, memberOverwrite?.deny);
+  return [everyone, roles, own].reduce((permissions, group) => {
+    const deny = bits(group.flatMap((overwrite) => overwrite.deny ?? []));
+    const allow = bits(group.flatMap((overwrite) => overwrite.allow ?? []));
+    return (permissions & ~deny) | allow;
+  }, base);
 }
 
-function apply(
-  permissions: bigint,
-  allow?: PermissionStrings[],
-  deny?: PermissionStrings[],
-) {
-  return (permissions & ~bits(deny)) | bits(allow);
-}
-
-function bits(permissions: readonly PermissionStrings[] = []) {
+function bits(permissions: readonly PermissionStrings[]): bigint {
   return permissions.reduce(
     (value, permission) => value | BitwisePermissionFlags[permission],
     0n,
   );
 }
 
-function has(permissions: bigint, permission: PermissionStrings) {
-  const flag = BitwisePermissionFlags[permission];
+function has(permissions: bigint, flag: bigint): boolean {
   return (permissions & flag) === flag;
 }

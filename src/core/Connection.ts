@@ -1,91 +1,69 @@
 import type { DiscordRuntime } from "./Discord.ts";
 
+type Hook = () => void | Promise<void>;
+
 export interface ConnectionOptions {
   runtime: DiscordRuntime;
-  beforeStart?: () => void | Promise<void>;
-  afterStart?: () => void | Promise<void>;
-  beforeStop?: () => void | Promise<void>;
-  afterStop?: () => void | Promise<void>;
+  beforeStart?: Hook;
+  afterStart?: Hook;
+  beforeStop?: Hook;
+  afterStop?: Hook;
 }
 
 export class Connection {
-  readonly #runtime: DiscordRuntime;
-  readonly #beforeStart: (() => void | Promise<void>) | undefined;
-  readonly #afterStart: (() => void | Promise<void>) | undefined;
-  readonly #beforeStop: (() => void | Promise<void>) | undefined;
-  readonly #afterStop: (() => void | Promise<void>) | undefined;
-  #startPromise: Promise<void> | undefined;
-  #stopPromise: Promise<void> | undefined;
+  readonly #options: ConnectionOptions;
+  #starting: Promise<void> | undefined;
+  #stopping: Promise<void> | undefined;
 
   public constructor(options: ConnectionOptions) {
-    this.#runtime = options.runtime;
-    this.#beforeStart = options.beforeStart;
-    this.#afterStart = options.afterStart;
-    this.#beforeStop = options.beforeStop;
-    this.#afterStop = options.afterStop;
+    this.#options = options;
   }
 
   public get isReady(): boolean {
-    return this.#runtime.isReady;
+    return this.#options.runtime.isReady;
   }
 
   public start(): Promise<void> {
-    if (this.#stopPromise) {
-      throw new Error("Kyro cannot start while it is stopping.");
-    }
-
-    if (this.isReady) return Promise.resolve();
-    if (this.#startPromise) return this.#startPromise;
-
-    this.#startPromise = this.#connect();
-    this.#clearAfter(this.#startPromise, "start");
-    return this.#startPromise;
+    if (this.#stopping)
+      return Promise.reject(
+        new Error("A stopped Kyro cannot start again. Create a new instance."),
+      );
+    return (this.#starting ??= this.#connect());
   }
 
   public stop(): Promise<void> {
-    if (this.#stopPromise) return this.#stopPromise;
-
-    const startPromise = this.#startPromise;
-    this.#stopPromise = this.#disconnect(startPromise);
-    this.#clearAfter(this.#stopPromise, "stop");
-    return this.#stopPromise;
+    return (this.#stopping ??= this.#disconnect());
   }
 
   async #connect(): Promise<void> {
+    const { runtime, beforeStart, afterStart } = this.#options;
     try {
-      await this.#beforeStart?.();
-      await this.#runtime.start();
-      await this.#afterStart?.();
+      await beforeStart?.();
+      if (this.#stopping) return;
+      await runtime.start();
+      await afterStart?.();
     } catch (error) {
-      try {
-        await this.#beforeStop?.();
-      } finally {
-        await this.#runtime.stop().catch(() => undefined);
-        await this.#afterStop?.();
-      }
+      this.#stopping ??= this.#close();
+      await this.#stopping.catch(() => undefined);
       throw error;
     }
   }
 
-  async #disconnect(startPromise: Promise<void> | undefined): Promise<void> {
-    if (startPromise) {
-      await startPromise.catch(() => undefined);
-    }
-
-    try {
-      await this.#beforeStop?.();
-    } finally {
-      await this.#runtime.stop();
-      await this.#afterStop?.();
-    }
+  async #disconnect(): Promise<void> {
+    await this.#starting?.catch(() => undefined);
+    await this.#close();
   }
 
-  #clearAfter(promise: Promise<void>, operation: "start" | "stop"): void {
-    const clear = (): void => {
-      if (operation === "start") this.#startPromise = undefined;
-      else this.#stopPromise = undefined;
-    };
-
-    void promise.then(clear, clear);
+  async #close(): Promise<void> {
+    const { runtime, beforeStop, afterStop } = this.#options;
+    try {
+      await beforeStop?.();
+    } finally {
+      try {
+        await runtime.stop();
+      } finally {
+        await afterStop?.();
+      }
+    }
   }
 }

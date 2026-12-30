@@ -12,12 +12,14 @@ export function addBuiltins(
   kyro: Kyro,
   commands: Iterable<BuiltinCommand>,
 ): void {
-  const enabled = new Set(commands);
-  if (
-    enabled.has("help") &&
-    !registry.values().some((command) => command.name === "help")
-  )
-    registry.add(help(registry));
-  if (enabled.has("reload")) registry.add(reload(kyro));
-  if (enabled.has("version")) registry.add(version(kyro));
+  const make = {
+    help: () => help(registry),
+    reload: () => reload(kyro),
+    version: () => version(kyro),
+  };
+  const names = new Set(registry.values().map((command) => command.name));
+  for (const name of new Set(commands)) {
+    const command = make[name]();
+    if (!names.has(command.name)) registry.add(command);
+  }
 }

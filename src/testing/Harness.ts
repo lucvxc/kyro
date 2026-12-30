@@ -1,9 +1,28 @@
 import type { Cmd } from "../commands/Cmd.ts";
-import { Registry } from "../commands/Registry.ts";
 import type { Context } from "../commands/Context.ts";
-import type { MessageContent } from "../ui/Message.ts";
-import type { Cmp, CmpContext, ComponentReply } from "../components/Cmp.ts";
 import type { Middleware } from "../commands/Middleware.ts";
+import { Registry } from "../commands/Registry.ts";
+import {
+  matchId,
+  owns,
+  type Cmp,
+  type CmpContext,
+  type ComponentReply,
+} from "../components/Cmp.ts";
+import { chain } from "../core/Chain.ts";
+import { Services, type ServiceToken } from "../core/Services.ts";
+import type { MessageContent } from "../ui/Message.ts";
+
+const argReaders = [
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "user",
+  "role",
+  "channel",
+  "attachment",
+];
 
 export interface TestCommandInput {
   source?: "slash" | "message";
@@ -32,7 +51,9 @@ export interface TestComponentResult {
 
 export class TestHarness {
   public readonly commands = new Registry();
+  public readonly services = new Services();
   readonly #components: Cmp[] = [];
+
   public constructor(private readonly middleware: readonly Middleware[] = []) {}
 
   public command(command: Cmd): this {
@@ -53,43 +74,25 @@ export class TestHarness {
     const command = this.commands.get(name, source);
     if (!command)
       throw new Error(`Command "${name}" is not registered for ${source}.`);
+
     const replies: MessageContent[] = [];
-    const values = input.args ?? {};
-    const ctx = new Proxy(
-      {
-        source,
-        command,
-        author: { id: input.userId ?? 1n },
-        guildId: input.guildId,
-        guild: input.guildId ? { id: input.guildId } : null,
-        signal: new AbortController().signal,
-        reply: async (content: MessageContent) => void replies.push(content),
-        send: async (_channel: unknown, content: MessageContent) =>
-          void replies.push(content),
-      },
-      {
-        get(target, property, receiver) {
-          if (
-            [
-              "string",
-              "number",
-              "integer",
-              "boolean",
-              "user",
-              "role",
-              "channel",
-              "attachment",
-            ].includes(String(property))
-          )
-            return (key: string) => values[key] ?? null;
-          return Reflect.get(target, property, receiver);
-        },
-      },
-    ) as unknown as Context;
-    await runMiddleware(
-      [...this.middleware, ...(command.middleware ?? [])],
-      ctx,
-      () => Promise.resolve(command.run(ctx)),
+    const reply = recorder(replies);
+    const read = (key: string): unknown =>
+      input.args?.[key] ?? command.args?.[key]?.default ?? null;
+    const ctx = {
+      ...this.#base(input),
+      ...Object.fromEntries(argReaders.map((reader) => [reader, read])),
+      source,
+      command,
+      author: { id: input.userId ?? 1n },
+      guildId: input.guildId,
+      reply,
+      editReply: reply,
+      followUp: reply,
+      send: (_channel: unknown, content: MessageContent) => reply(content),
+    } as unknown as Context;
+    await chain([...this.middleware, ...(command.middleware ?? [])], ctx, () =>
+      command.run(ctx),
     );
     return { replies, command: command.name };
   }
@@ -98,39 +101,42 @@ export class TestHarness {
     id: string,
     input: TestComponentInput = {},
   ): Promise<TestComponentResult> {
-    const match = this.#components
-      .map((item) => ({ item, match: componentMatch(item, id) }))
-      .find((value) => value.match !== null);
-    if (!match) throw new Error(`Component "${id}" is not registered.`);
+    const item = this.#components.find((value) => matchId(value, id));
+    if (!item) throw new Error(`Component "${id}" is not registered.`);
+
     const replies: ComponentReply[] = [];
     const updates: ComponentReply[] = [];
-    const params = match.match!;
+    const params = matchId(item, id)!;
+    const reply = recorder(replies);
     const ctx = {
+      ...this.#base(input),
       id,
       params,
       values: input.values ?? [],
       user: { id: input.userId ?? 1n },
-      guild: input.guildId ? { id: input.guildId } : null,
-      signal: new AbortController().signal,
       field: (name: string) => input.fields?.[name] ?? null,
-      reply: async (content: ComponentReply) => void replies.push(content),
-      private: async (content: ComponentReply) => void replies.push(content),
-      update: async (content: ComponentReply) => void updates.push(content),
+      reply,
+      private: reply,
+      followUp: reply,
+      update: recorder(updates),
     } as unknown as CmpContext;
-    const owner =
-      typeof match.item.owner === "function"
-        ? await match.item.owner(ctx)
-        : match.item.owner;
-    if (
-      owner !== undefined &&
-      owner !== true &&
-      (owner === false || String(owner) !== String(ctx.user.id))
-    )
+    if (!(await owns(item, ctx)))
       throw new Error("Component ownership check failed.");
-    await runComponentMiddleware(match.item.middleware ?? [], ctx, () =>
-      Promise.resolve(match.item.run(ctx)),
-    );
+    await chain(item.middleware ?? [], ctx, () => item.run(ctx));
     return { replies, updates, params };
+  }
+
+  #base({ guildId }: { guildId?: bigint }): object {
+    const nothing = async (): Promise<void> => undefined;
+    return {
+      guild: guildId ? { id: guildId } : null,
+      services: this.services,
+      service: <T>(token: ServiceToken<T>): T => this.services.get(token),
+      signal: new AbortController().signal,
+      defer: nothing,
+      deferPrivate: nothing,
+      deferReply: nothing,
+    };
   }
 }
 
@@ -140,38 +146,8 @@ export function createTestKyro(...commands: Cmd[]): TestHarness {
   return harness;
 }
 
-async function runMiddleware(
-  middleware: readonly Middleware[],
-  ctx: Context,
-  run: () => Promise<void>,
-  index = 0,
-): Promise<void> {
-  const current = middleware[index];
-  if (!current) return run();
-  await current(ctx, () => runMiddleware(middleware, ctx, run, index + 1));
-}
-
-async function runComponentMiddleware(
-  middleware: NonNullable<Cmp["middleware"]>,
-  ctx: CmpContext,
-  run: () => Promise<void>,
-  index = 0,
-): Promise<void> {
-  const current = middleware[index];
-  if (!current) return run();
-  await current(ctx, () =>
-    runComponentMiddleware(middleware, ctx, run, index + 1),
-  );
-}
-
-function componentMatch(item: Cmp, id: string): string[] | null {
-  if (typeof item.id === "string") {
-    const base = item.id.split(":");
-    const parts = id.split(":");
-    return parts.slice(0, base.length).join(":") === item.id
-      ? parts.slice(base.length)
-      : null;
-  }
-  const match = id.match(item.id);
-  return match ? match.slice(1) : null;
+function recorder<T>(values: T[]): (value: T) => Promise<void> {
+  return async (value) => {
+    values.push(value);
+  };
 }

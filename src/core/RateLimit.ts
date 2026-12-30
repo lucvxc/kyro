@@ -1,3 +1,5 @@
+import { Windows } from "./Window.ts";
+
 export type RateLimitScope = "user" | "guild" | "channel" | "global";
 
 export interface RateLimitAdapter {
@@ -12,33 +14,53 @@ export interface RateLimitPolicy {
   adapter?: RateLimitAdapter;
 }
 
+export interface ScopeIds {
+  userId: bigint;
+  guildId?: bigint;
+  channelId?: bigint;
+}
+
 export class MemoryRateLimitAdapter implements RateLimitAdapter {
-  readonly #uses = new Map<string, number[]>();
+  readonly #uses = new Windows();
+
   public async consume(
     key: string,
     limit: number,
     windowMs: number,
   ): Promise<number> {
-    const now = Date.now();
-    const uses = (this.#uses.get(key) ?? []).filter(
-      (time) => time > now - windowMs,
-    );
-    if (uses.length >= limit) {
-      this.#uses.set(key, uses);
-      return Math.max(1, Math.ceil((uses[0]! + windowMs - now) / 1_000));
-    }
-    uses.push(now);
-    this.#uses.set(key, uses);
-    if (this.#uses.size > 10_000) this.#sweep(now, windowMs);
-    return 0;
+    return this.#uses.use(key, limit, windowMs);
   }
+
   public clear(): void {
     this.#uses.clear();
   }
-  #sweep(now: number, windowMs: number): void {
-    for (const [key, uses] of this.#uses)
-      if (!uses.some((time) => time > now - windowMs)) this.#uses.delete(key);
-  }
+}
+
+export function scopeKey(
+  name: string,
+  scope: RateLimitScope,
+  ids: ScopeIds,
+): string {
+  const subjects = {
+    global: "global",
+    guild: ids.guildId ?? "dm",
+    channel: ids.channelId ?? "none",
+    user: ids.userId,
+  };
+  return `${name}:${scope}:${subjects[scope]}`;
+}
+
+export function consumeLimit(
+  name: string,
+  policy: RateLimitPolicy,
+  ids: ScopeIds,
+  fallback: RateLimitAdapter,
+): Promise<number> {
+  return (policy.adapter ?? fallback).consume(
+    scopeKey(name, policy.scope ?? "user", ids),
+    policy.limit,
+    policy.window * 1_000,
+  );
 }
 
 export function validateRateLimit(policy: RateLimitPolicy): void {

@@ -1,18 +1,24 @@
 import {
+  BitwisePermissionFlags,
+  UserFlags,
   avatarUrl,
   bannerUrl,
   calculatePermissions,
   memberAvatarUrl,
   snowflakeToTimestamp,
+  type Guild,
   type ImageFormat,
   type Member,
   type User,
 } from "discordeno";
 import { dominant } from "../ui/Image.ts";
+import { rolePermissions } from "./Permissions.ts";
+
 export class UserStats {
   public constructor(
     private readonly user: User,
     private readonly member: Member | null,
+    private readonly guild?: Guild,
   ) {}
   public get id(): string {
     return String(this.user.id);
@@ -41,27 +47,28 @@ export class UserStats {
     return this.member?.nick ?? null;
   }
   public get highestRole(): string | null {
-    const id = this.member?.roles.at(-1);
-    return id ? `<@&${id}>` : null;
+    return this.roles(1)[0] ?? null;
   }
   public get inServer(): boolean {
     return this.member !== null;
   }
   public get permissions(): string[] {
-    return this.member?.permissions
-      ? calculatePermissions(this.member.permissions.bitfield).map(pretty)
-      : [];
+    const bits = this.#permissionBits;
+    return bits === undefined ? [] : calculatePermissions(bits).map(pretty);
   }
   public get badges(): string[] {
-    return this.user.publicFlags ? [String(this.user.publicFlags)] : [];
+    const flags = this.user.publicFlags?.bitfield ?? 0;
+    return Object.entries(UserFlags)
+      .filter(([, flag]) => typeof flag === "number" && Number(flags) & flag)
+      .map(([name]) => name.replace(/([a-z\d])([A-Z])/g, "$1 $2"));
   }
   public roles(limit = 50): string[] {
-    return (
-      this.member?.roles
-        .slice(-limit)
-        .reverse()
-        .map((id) => `<@&${id}>`) ?? []
-    );
+    const position = (id: bigint): number =>
+      this.guild?.roles?.get(id)?.position ?? 0;
+    return (this.member?.roles ?? [])
+      .toSorted((a, b) => position(b) - position(a))
+      .slice(0, limit)
+      .map((id) => `<@&${id}>`);
   }
   public avatar(format: ImageFormat = "png"): string {
     return (
@@ -92,7 +99,17 @@ export class UserStats {
       source === "banner" ? (this.banner() ?? this.avatar()) : this.avatar(),
     );
   }
+
+  get #permissionBits(): bigint | undefined {
+    if (!this.member) return undefined;
+    if (this.member.permissions) return this.member.permissions.bitfield;
+    if (!this.guild) return undefined;
+    return this.guild.ownerId === this.user.id
+      ? BitwisePermissionFlags.ADMINISTRATOR
+      : rolePermissions(this.member, this.guild.roles, this.guild.id);
+  }
 }
+
 function pretty(value: string): string {
   return value.toLowerCase().replaceAll("_", " ");
 }

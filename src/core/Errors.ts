@@ -1,3 +1,5 @@
+import { log } from "./Log.ts";
+
 export type ErrorPhase =
   | "command"
   | "autocomplete"
@@ -27,9 +29,7 @@ export class FrameworkError extends Error {
   public constructor(details: FrameworkErrorDetails) {
     super(
       `${details.phase}${details.route ? ` "${details.route}"` : ""} failed.`,
-      {
-        cause: details.cause,
-      },
+      { cause: details.cause },
     );
     this.name = "FrameworkError";
     this.phase = details.phase;
@@ -43,3 +43,19 @@ export class FrameworkError extends Error {
 export type FrameworkErrorHandler = (
   error: FrameworkError,
 ) => void | Promise<void>;
+
+export async function report(
+  error: FrameworkError,
+  handler?: FrameworkErrorHandler,
+): Promise<void> {
+  if (!handler) {
+    log.error(error.message, error.cause);
+    return;
+  }
+  log.count(error.message);
+  try {
+    await handler(error);
+  } catch (cause) {
+    log.error("The framework error handler failed.", cause);
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "@lucvmf/kyro",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A production-ready Discordeno framework for commands, events, components, plugins, and services.",
   "license": "MIT",
   "private": false,
@@ -22,12 +22,12 @@
   },
   "type": "module",
   "scripts": {
-    "test": "bun test",
-    "check": "bunx tsc --noEmit",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
-    "build": "bun build index.ts src/cli.ts --outdir dist --target node --packages external",
-    "prepublishOnly": "bun run format:check && bun run check && bun test && bun run build"
+    "test": "deno test -A --parallel",
+    "check": "deno check index.ts src/cli.ts examples tests",
+    "format": "deno run -A npm:prettier --write .",
+    "format:check": "deno run -A npm:prettier --check .",
+    "build": "deno bundle --platform=deno --external 'discordeno' --external 'drizzle-orm' --external 'drizzle-orm/*' --external 'moonlink.js' --external 'postgres' --external 'sharp' --outdir dist index.ts src/cli.ts",
+    "prepublishOnly": "deno task format:check && deno task check && deno task test && deno task build"
   },
   "files": [
     "dist",
@@ -38,18 +38,14 @@
     "examples"
   ],
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/node": "^22",
     "prettier": "^3.9.6"
   },
-  "peerDependencies": {
-    "typescript": "^5"
-  },
   "dependencies": {
-    "chalk": "^5.6.2",
     "discordeno": "^21.0.0",
-    "drizzle-orm": "^0.45.2",
+    "drizzle-orm": "^0.45.4",
     "moonlink.js": "^5.2.0",
-    "postgres": "^3.4.9",
-    "sharp": "^0.35.3"
+    "postgres": "^4.4.0",
+    "sharp": "^0.35.6"
   }
 }

@@ -23,8 +23,8 @@ export class DrizzleDB<
     this.db = makeDB({ client: this.#sql, schema: options?.schema });
   }
 
-  public async close(): Promise<void> {
-    await this.#sql.end();
+  public async close(timeout = 5): Promise<void> {
+    await this.#sql.end({ timeout });
   }
 }
 

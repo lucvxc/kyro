@@ -10,9 +10,9 @@ export {
   DiscordRuntime,
   freshMemberCount,
   runtimeStats,
-  snowflake,
-  snowflakeString,
 } from "./core/Discord.ts";
+export { snowflake, snowflakeString } from "./core/Snowflake.ts";
+export { version } from "./core/Version.ts";
 export type {
   DiscordBot,
   DiscordEvent,
@@ -47,9 +47,14 @@ export {
   type CmdContext,
   type CmdType,
 } from "./commands/Cmd.ts";
-export { Context, type Source } from "./commands/Context.ts";
+export {
+  Context,
+  type ContextOptions,
+  type Source,
+} from "./commands/Context.ts";
 export { help } from "./commands/Help.ts";
 export { Registry } from "./commands/Registry.ts";
+export { Words } from "./commands/Words.ts";
 export { Loader as CommandLoader } from "./commands/Loader.ts";
 export { compileSlash } from "./commands/Compiler.ts";
 export { Catalog, type Category } from "./commands/Catalog.ts";
@@ -79,7 +84,7 @@ export { ChannelStats } from "./guild/ChannelStats.ts";
 export { EmojiStats } from "./guild/EmojiStats.ts";
 export { RoleStats } from "./guild/RoleStats.ts";
 export { UserStats } from "./guild/UserStats.ts";
-export { findRole, findUser } from "./guild/Lookup.ts";
+export { findChannel, findRole, findUser } from "./guild/Lookup.ts";
 export { audit, type AuditQuery } from "./guild/Audit.ts";
 export { DrizzleDB, drizzle, type DrizzleOptions } from "./db/Drizzle.ts";
 export { Cache, type CacheOptions } from "./core/Cache.ts";

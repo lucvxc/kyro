@@ -1,0 +1,27 @@
+{
+  "name": "@lucvmf/kyro",
+  "version": "0.2.0",
+  "exports": {
+    ".": "./index.ts",
+    "./cli": "./src/cli.ts"
+  },
+  "nodeModulesDir": "manual",
+  "imports": {
+    "discordeno": "npm:discordeno@^21.0.0",
+    "drizzle-orm": "npm:drizzle-orm@^0.45.4",
+    "moonlink.js": "npm:moonlink.js@^5.2.0",
+    "postgres": "npm:postgres@^4.4.0",
+    "sharp": "npm:sharp@^0.35.6",
+    "@std/expect": "jsr:@std/expect@^1"
+  },
+  "compilerOptions": {
+    "lib": ["esnext", "dom", "dom.iterable", "deno.ns"],
+    "types": ["node"],
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "verbatimModuleSyntax": true
+  }
+}

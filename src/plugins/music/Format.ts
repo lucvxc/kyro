@@ -9,5 +9,12 @@ export function song(track: Track): string {
 
 export function songLength(milliseconds: number): string {
   const seconds = Math.floor(milliseconds / 1_000);
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const parts = hours ? [hours, pad(minutes)] : [minutes];
+  return [...parts, pad(seconds % 60)].join(":");
+}
+
+function pad(value: number): string {
+  return String(value).padStart(2, "0");
 }

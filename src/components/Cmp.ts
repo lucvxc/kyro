@@ -4,20 +4,17 @@ import {
   type InteractionCallbackData,
   type PermissionStrings,
 } from "discordeno";
+import type { Step } from "../core/Chain.ts";
 import type { DiscordBot, DiscordInteraction } from "../core/Discord.ts";
 import type { MessageContent } from "../ui/Message.ts";
-import type { RateLimitPolicy } from "../core/RateLimit.ts";
+import { validateRateLimit, type RateLimitPolicy } from "../core/RateLimit.ts";
 import type { ServiceToken, Services } from "../core/Services.ts";
-import { validateRateLimit } from "../core/RateLimit.ts";
 
 export type ComponentInput = DiscordInteraction;
 export type ComponentReply = MessageContent;
 export type ComponentId = string | RegExp;
 export type ComponentNext = () => Promise<void>;
-export type ComponentMiddleware = (
-  ctx: CmpContext,
-  next: ComponentNext,
-) => void | Promise<void>;
+export type ComponentMiddleware = Step<CmpContext>;
 
 export interface CmpContext {
   readonly client: DiscordBot;
@@ -104,4 +101,21 @@ export function isComponentInteraction(value: DiscordInteraction): boolean {
     value.type === InteractionTypes.MessageComponent ||
     value.type === InteractionTypes.ModalSubmit
   );
+}
+
+export function matchId(item: Cmp, id: string): string[] | undefined {
+  if (typeof item.id !== "string") return id.match(item.id)?.slice(1);
+  if (id === item.id) return [];
+  return id.startsWith(`${item.id}:`)
+    ? id.slice(item.id.length + 1).split(":")
+    : undefined;
+}
+
+export async function owns(item: Cmp, ctx: CmpContext): Promise<boolean> {
+  if (item.owner === undefined) return true;
+  const owner =
+    typeof item.owner === "function" ? await item.owner(ctx) : item.owner;
+  return typeof owner === "boolean"
+    ? owner
+    : String(owner) === String(ctx.user.id);
 }

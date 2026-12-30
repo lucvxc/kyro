@@ -1,3 +1,6 @@
+import type { Localization } from "discordeno";
+import { checkNames, checkTexts, commandName, isText } from "./Locale.ts";
+
 export type ArgType =
   | "string"
   | "number"
@@ -8,18 +11,20 @@ export type ArgType =
   | "channel"
   | "attachment";
 
+export interface ArgChoice {
+  name: string;
+  value: string | number;
+  nameLocalizations?: Localization;
+}
+
 export interface Arg {
   type: ArgType;
   description?: string;
-  nameLocalizations?: LocalizationMap;
-  descriptionLocalizations?: LocalizationMap;
+  nameLocalizations?: Localization;
+  descriptionLocalizations?: Localization;
   required?: boolean;
   default?: string | number | boolean;
-  choices?: readonly {
-    name: string;
-    value: string | number;
-    nameLocalizations?: LocalizationMap;
-  }[];
+  choices?: readonly ArgChoice[];
   autocomplete?: boolean;
   min?: number;
   max?: number;
@@ -31,157 +36,132 @@ export interface Arg {
 export type Args = Record<string, Arg>;
 
 export function checkArgs(args: Args | undefined): void {
-  if (!args) return;
-
-  const entries = Object.entries(args);
-  if (entries.length > 25) {
+  const entries = Object.entries(args ?? {});
+  if (entries.length > 25)
     throw new TypeError("Commands can have at most 25 arguments.");
-  }
 
   let optional = false;
-
   for (const [name, arg] of entries) {
-    if (!/^[a-z0-9_-]{1,32}$/.test(name)) {
-      throw new TypeError(
-        `Argument "${name}" must use 1-32 lowercase letters, numbers, hyphens, or underscores.`,
-      );
-    }
+    checkText(name, arg);
+    checkChoices(name, arg);
+    checkDefault(name, arg);
+    checkLimits(name, arg);
 
-    const description = arg.description?.trim();
-    checkNames(arg.nameLocalizations, `Argument "${name}"`);
-    checkDescriptions(arg.descriptionLocalizations, `Argument "${name}"`);
-    if (
-      arg.description !== undefined &&
-      (!description || description.length > 100)
-    ) {
-      throw new TypeError(
-        `Argument "${name}" description must contain 1-100 characters.`,
-      );
-    }
-    if (arg.autocomplete && arg.choices?.length) {
-      throw new TypeError(
-        `Argument "${name}" cannot use both autocomplete and choices.`,
-      );
-    }
-    if (
-      arg.autocomplete &&
-      !["string", "number", "integer"].includes(arg.type)
-    ) {
-      throw new TypeError(
-        `Argument "${name}" autocomplete is only supported for strings and numbers.`,
-      );
-    }
-    if (arg.choices && !["string", "number", "integer"].includes(arg.type)) {
-      throw new TypeError(
-        `Argument "${name}" choices are only supported for strings and numbers.`,
-      );
-    }
-    if (arg.choices && (arg.choices.length === 0 || arg.choices.length > 25)) {
-      throw new TypeError(
-        `Argument "${name}" must have between 1 and 25 choices.`,
-      );
-    }
-    for (const choice of arg.choices ?? []) {
-      checkChoiceNames(
-        choice.nameLocalizations,
-        `Argument "${name}" choice "${choice.name}"`,
-      );
-      if (!choice.name.trim() || choice.name.length > 100)
-        throw new TypeError(
-          `Argument "${name}" choice names must contain 1-100 characters.`,
-        );
-      if (
-        typeof choice.value === "string" &&
-        (choice.value.length === 0 || choice.value.length > 100)
-      ) {
-        throw new TypeError(
-          `Argument "${name}" string choice values must contain 1-100 characters.`,
-        );
-      }
-    }
-    if (arg.default !== undefined) {
-      const valid =
-        (arg.type === "string" && typeof arg.default === "string") ||
-        ((arg.type === "number" || arg.type === "integer") &&
-          typeof arg.default === "number") ||
-        (arg.type === "boolean" && typeof arg.default === "boolean");
-      if (!valid)
-        throw new TypeError(
-          `Argument "${name}" has a default value with the wrong type.`,
-        );
-      if (arg.required)
-        throw new TypeError(
-          `Argument "${name}" cannot be required and have a default value.`,
-        );
-    }
-    if (
-      arg.type === "integer" &&
-      typeof arg.default === "number" &&
-      !Number.isInteger(arg.default)
-    )
-      throw new TypeError(
-        `Argument "${name}" integer default must be an integer.`,
-      );
-    if (
-      (arg.minLength !== undefined || arg.maxLength !== undefined) &&
-      arg.type !== "string"
-    )
-      throw new TypeError(
-        `Argument "${name}" length constraints require a string.`,
-      );
-    if (arg.channelTypes && arg.type !== "channel")
-      throw new TypeError(
-        `Argument "${name}" channel types require a channel.`,
-      );
-    if (arg.min !== undefined && arg.max !== undefined && arg.min > arg.max)
-      throw new TypeError(
-        `Argument "${name}" minimum cannot exceed its maximum.`,
-      );
-    if (
-      arg.minLength !== undefined &&
-      arg.maxLength !== undefined &&
-      arg.minLength > arg.maxLength
-    )
-      throw new TypeError(
-        `Argument "${name}" minimum length cannot exceed its maximum length.`,
-      );
-
-    if (!arg.required) optional = true;
-    else if (optional) {
+    if (arg.required && optional)
       throw new TypeError(
         "Required arguments must be declared before optional arguments.",
       );
-    }
+    optional ||= !arg.required;
   }
 }
 
-function checkNames(values: LocalizationMap | undefined, label: string): void {
-  for (const value of Object.values(values ?? {}))
-    if (value !== null && !/^[\p{Ll}\p{Lm}\p{Lo}\p{N}_-]{1,32}$/u.test(value))
-      throw new TypeError(`${label} localized names are invalid.`);
+function checkText(name: string, arg: Arg): void {
+  ensure(
+    commandName.test(name),
+    name,
+    "must use 1-32 lowercase letters, numbers, hyphens, or underscores.",
+  );
+  ensure(
+    arg.description === undefined || isText(arg.description),
+    name,
+    "description must contain 1-100 characters.",
+  );
+  checkNames(arg.nameLocalizations, `Argument "${name}"`);
+  checkTexts(
+    arg.descriptionLocalizations,
+    `Argument "${name}"`,
+    "descriptions",
+  );
 }
 
-function checkChoiceNames(
-  values: LocalizationMap | undefined,
-  label: string,
-): void {
-  for (const value of Object.values(values ?? {}))
-    if (value !== null && (!value.trim() || value.length > 100))
-      throw new TypeError(
-        `${label} localized names must contain 1-100 characters.`,
-      );
+function checkChoices(name: string, arg: Arg): void {
+  const hasValue = arg.type === "string" || isNumeric(arg);
+  ensure(
+    !arg.autocomplete || !arg.choices?.length,
+    name,
+    "cannot use both autocomplete and choices.",
+  );
+  ensure(
+    !arg.autocomplete || hasValue,
+    name,
+    "autocomplete is only supported for strings and numbers.",
+  );
+  if (!arg.choices) return;
+
+  ensure(hasValue, name, "choices are only supported for strings and numbers.");
+  ensure(
+    arg.choices.length > 0 && arg.choices.length <= 25,
+    name,
+    "must have between 1 and 25 choices.",
+  );
+  for (const choice of arg.choices) {
+    ensure(
+      isText(choice.name),
+      name,
+      "choice names must contain 1-100 characters.",
+    );
+    ensure(
+      typeof choice.value !== "string" ||
+        (choice.value.length > 0 && choice.value.length <= 100),
+      name,
+      "string choice values must contain 1-100 characters.",
+    );
+    checkTexts(
+      choice.nameLocalizations,
+      `Argument "${name}" choice "${choice.name}"`,
+      "names",
+    );
+  }
 }
 
-function checkDescriptions(
-  values: LocalizationMap | undefined,
-  label: string,
-): void {
-  for (const value of Object.values(values ?? {}))
-    if (value !== null && (!value.trim() || value.length > 100))
-      throw new TypeError(
-        `${label} localized descriptions must contain 1-100 characters.`,
-      );
+function checkDefault(name: string, arg: Arg): void {
+  if (arg.default === undefined) return;
+  const type = isNumeric(arg) ? "number" : arg.type;
+  ensure(
+    typeof arg.default === type,
+    name,
+    "has a default value with the wrong type.",
+  );
+  ensure(!arg.required, name, "cannot be required and have a default value.");
+  ensure(
+    arg.type !== "integer" || Number.isInteger(arg.default),
+    name,
+    "integer default must be an integer.",
+  );
 }
-import type { Localization } from "discordeno";
 
-type LocalizationMap = Localization;
+function checkLimits(name: string, arg: Arg): void {
+  ensure(
+    (arg.minLength ?? arg.maxLength) === undefined || arg.type === "string",
+    name,
+    "length constraints require a string.",
+  );
+  ensure(
+    (arg.min ?? arg.max) === undefined || isNumeric(arg),
+    name,
+    "min and max require a number.",
+  );
+  ensure(
+    !arg.channelTypes || arg.type === "channel",
+    name,
+    "channel types require a channel.",
+  );
+  ensure(
+    (arg.min ?? -Infinity) <= (arg.max ?? Infinity),
+    name,
+    "minimum cannot exceed its maximum.",
+  );
+  ensure(
+    (arg.minLength ?? 0) <= (arg.maxLength ?? Infinity),
+    name,
+    "minimum length cannot exceed its maximum length.",
+  );
+}
+
+function isNumeric(arg: Arg): boolean {
+  return arg.type === "number" || arg.type === "integer";
+}
+
+function ensure(valid: boolean, name: string, message: string): void {
+  if (!valid) throw new TypeError(`Argument "${name}" ${message}`);
+}

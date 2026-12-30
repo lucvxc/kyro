@@ -1,6 +1,9 @@
-import { embed } from "../ui/Embed.ts";
-import type { Cmd } from "./Cmd.ts";
+import { embed, type Embed } from "../ui/Embed.ts";
+import type { Catalog } from "./Catalog.ts";
+import type { Cmd, Entry } from "./Cmd.ts";
 import type { Registry } from "./Registry.ts";
+
+const maxDescription = 4_096;
 
 export function help(registry: Registry): Cmd {
   return {
@@ -10,66 +13,58 @@ export function help(registry: Registry): Cmd {
     aliases: ["h"],
     args: { command: { type: "string", description: "Command to look up" } },
     run: (ctx) => {
-      const query = ctx.string("command")?.trim().toLowerCase();
-      const commands = registry
-        .values()
-        .filter((command) => command.name !== "help");
-      const selected = query
-        ? commands.find(
-            (command) =>
-              command.name === query || command.aliases.includes(query),
-          )
-        : undefined;
-
-      if (query && !selected)
-        return ctx.reply(`I couldn't find a command named "${query}".`);
-
-      const card = embed()
-        .title(selected ? `/${selected.name}` : "Kyro Help")
-        .desc(
-          selected
-            ? selected.description
-            : "Use `/help <command>` to see details about a command.",
-        )
-        .color("#5865F2")
-        .footer(
-          selected
-            ? "Kyro command help"
-            : `${commands.length} commands available`,
-        )
-        .time();
-
-      if (selected) {
-        const args = Object.entries(selected.args ?? {})
-          .map(
-            ([name, arg]) =>
-              `• \`${name}\` - ${arg.description ?? "No description"}${arg.required ? " **required**" : ""}`,
-          )
-          .join("\n");
-        const usage = `\`/${selected.name}${Object.keys(selected.args ?? {})
-          .map((name) => ` <${name}>`)
-          .join("")}\``;
-        card.field("Usage", usage);
-        if (args) card.field("Arguments", args);
-        if (selected.aliases.length)
-          card.field(
-            "Aliases",
-            selected.aliases.map((alias) => `\`${alias}\``).join("  ·  "),
-          );
-      } else {
-        const list = commands
-          .slice(0, 25)
-          .map((command) => {
-            const aliases = command.aliases.length
-              ? `  ·  *${command.aliases.map((alias) => `\`${alias}\``).join(" ")}*`
-              : "";
-            return `**/${command.name}**${aliases}\n${command.description}`;
-          })
-          .join("\n\n");
-        card.field("Commands", list || "No commands registered.");
-      }
-
-      return ctx.reply(card);
+      const query = ctx.string("command");
+      if (!query) return ctx.reply(overview(registry.catalog.visible));
+      const command = registry.catalog.visible.find(query);
+      return ctx.reply(
+        command
+          ? details(command, ctx.prefix)
+          : `I couldn't find a command named "${query}".`,
+      );
     },
   };
+}
+
+function overview(catalog: Catalog): Embed {
+  const commands = catalog.commands.filter(({ name }) => name !== "help");
+  const groups = Map.groupBy(commands, ({ category }) => category);
+  const sections = catalog.categories.flatMap(({ name, label }) => {
+    const names = groups.get(name)?.map((command) => `\`${command.name}\``);
+    return names ? [`**${label}**\n${names.join(", ")}`] : [];
+  });
+  const text = sections.join("\n\n") || "No commands registered.";
+  return embed({
+    title: "Commands",
+    description:
+      text.length > maxDescription
+        ? `${text.slice(0, maxDescription - 1)}…`
+        : text,
+    color: "#5865F2",
+    footer: `${commands.length} command${commands.length === 1 ? "" : "s"}`,
+  });
+}
+
+function details(command: Entry, prefix: string): Embed {
+  const card = embed({
+    title: command.name,
+    description: command.description,
+    color: "#5865F2",
+  }).field("Usage", `\`${prefix}${command.syntax}\``);
+
+  const args = Object.entries(command.args ?? {}).map(
+    ([name, arg]) =>
+      `\`${name}\`: ${arg.description ?? "No description"}${arg.required ? " (required)" : ""}`,
+  );
+  for (let index = 0; index < args.length; index += 8)
+    card.field(
+      index ? "\u200b" : "Arguments",
+      args.slice(index, index + 8).join("\n"),
+    );
+  if (command.aliases.length)
+    card.field(
+      "Aliases",
+      command.aliases.map((alias) => `\`${alias}\``).join(", "),
+    );
+  if (command.example) card.field("Example", `\`${command.example}\``);
+  return card;
 }

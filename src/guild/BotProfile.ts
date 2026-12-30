@@ -106,7 +106,7 @@ async function image(
   if (!url) return undefined;
   if (url.startsWith("data:image/")) return url;
 
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(8_000) });
   if (!response.ok)
     throw new UserError(
       `I could not download that image (${response.status}).`,

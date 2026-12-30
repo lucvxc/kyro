@@ -1,17 +1,24 @@
-import type { Cmd, CmdType, Entry } from "./Cmd.ts";
+import type { Cmd, CmdContext, CmdType, Entry } from "./Cmd.ts";
 import { checkArgs } from "./Arg.ts";
 import { Catalog } from "./Catalog.ts";
+import { checkNames, checkTexts, commandName, isText } from "./Locale.ts";
+import { Words } from "./Words.ts";
+import { isSnowflake } from "../core/Snowflake.ts";
 import { validateRateLimit } from "../core/RateLimit.ts";
+
+const maxSlashDepth = 3;
+const contexts = ["both", "guild", "dms"];
 
 export interface Match {
   command: Entry;
-  args: readonly string[];
+  words: Words;
 }
 
 export class Registry {
   readonly #commands = new Map<string, Entry>();
   readonly #aliases = new Map<string, Entry>();
   #sealed = false;
+  #depth = 0;
   #catalog: Catalog | undefined;
 
   public get size(): number {
@@ -45,15 +52,12 @@ export class Registry {
     const name = path.join(" ");
     const aliases = (command.aliases ?? [])
       .map(normalize)
-      // A self-alias is redundant and can be produced by legacy command
-      // manifests. Keep the primary name, but do not fail the whole loader.
       .filter((alias) => alias !== name);
     const permissions = command.permissions ?? [];
     const botPermissions = command.botPermissions ?? [];
     const guilds = [...new Set(command.guilds ?? [])].sort();
     const category = normalizeCategory(command.category ?? "general");
-    const syntax =
-      command.syntax?.trim() || makeSyntax(path.join(" "), command.args);
+    const syntax = command.syntax?.trim() || makeSyntax(name, command.args);
 
     validate(command, path, type, aliases, context, guilds);
 
@@ -76,9 +80,10 @@ export class Registry {
       syntax,
     });
     this.#commands.set(name, registered);
-    this.#catalog = undefined;
-
     for (const alias of aliases) this.#aliases.set(alias, registered);
+    for (const value of [name, ...aliases])
+      this.#depth = Math.max(this.#depth, value.split(" ").length);
+    this.#catalog = undefined;
     return this;
   }
 
@@ -87,32 +92,19 @@ export class Registry {
     const command =
       this.#commands.get(name) ??
       (source === "message" ? this.#aliases.get(name) : undefined);
-
-    if (!command) return undefined;
-
-    const supportsSource =
-      command.type === "hybrid" ||
-      (source === "slash" && command.type === "slash") ||
-      (source === "message" && command.type === "message");
-
-    return supportsSource ? command : undefined;
+    return command?.type === "hybrid" || command?.type === source
+      ? command
+      : undefined;
   }
 
   public match(input: string): Match | undefined {
-    const tokens = tokenize(input);
-
-    for (let length = tokens.length; length > 0; length -= 1) {
-      const command = this.get(tokens.slice(0, length).join(" "), "message");
-      if (command) {
-        return { command, args: tokens.slice(length) };
-      }
+    const words = new Words(input);
+    const longest = Math.min(words.length, this.#depth);
+    for (let length = longest; length > 0; length -= 1) {
+      const command = this.get(words.join(0, length), "message");
+      if (command) return { command, words: words.skip(length) };
     }
-
     return undefined;
-  }
-
-  public matchAs(command: Entry, input: string): Match {
-    return { command, args: tokenize(input) };
   }
 
   public subs(input: string): readonly Entry[] {
@@ -137,10 +129,24 @@ export class Registry {
     this.#sealed = true;
   }
 
-  public reset(): void {
+  public reset(): () => void {
+    const commands = [...this.#commands];
+    const aliases = [...this.#aliases];
+    const sealed = this.#sealed;
+    this.#replace([], [], false);
+    return () => this.#replace(commands, aliases, sealed);
+  }
+
+  #replace(
+    commands: Iterable<[string, Entry]>,
+    aliases: Iterable<[string, Entry]>,
+    sealed: boolean,
+  ): void {
     this.#commands.clear();
     this.#aliases.clear();
-    this.#sealed = false;
+    for (const [name, command] of commands) this.#commands.set(name, command);
+    for (const [name, command] of aliases) this.#aliases.set(name, command);
+    this.#sealed = sealed;
     this.#catalog = undefined;
   }
 
@@ -155,7 +161,7 @@ export class Registry {
   #assertScope(root: string, type: CmdType, guilds: readonly string[]): void {
     if (type === "message") return;
     const scope = guilds.join(",");
-    const conflict = this.values().find(
+    const conflict = this.values().some(
       (command) =>
         command.type !== "message" &&
         command.path[0] === root &&
@@ -170,11 +176,7 @@ export class Registry {
 
 function parsePath(name: string): readonly string[] {
   const path = normalize(name).split(" ").filter(Boolean);
-
-  if (path.length === 0) {
-    throw new TypeError("A command name cannot be empty.");
-  }
-
+  ensure(path.length > 0, "A command name cannot be empty.");
   return path;
 }
 
@@ -184,7 +186,7 @@ function normalize(name: string): string {
 
 function normalizeCategory(value: string): string {
   const category = value.trim().toLowerCase();
-  if (!category) throw new TypeError("Command categories cannot be empty.");
+  ensure(Boolean(category), "Command categories cannot be empty.");
   return category;
 }
 
@@ -200,129 +202,88 @@ function validate(
   path: readonly string[],
   type: CmdType,
   aliases: readonly string[],
-  context: Cmd["context"],
+  context: CmdContext,
   guilds: readonly string[],
 ): void {
-  if (typeof command.run !== "function") {
-    throw new TypeError(`Command "${path.join(" ")}" requires a run function.`);
-  }
-
+  const label = `Command "${path.join(" ")}"`;
+  ensure(
+    typeof command.run === "function",
+    `${label} requires a run function.`,
+  );
+  ensure(
+    isText(command.description),
+    "Command descriptions must contain between 1 and 100 characters.",
+  );
+  ensure(
+    contexts.includes(context),
+    'Command context must be "both", "guild", or "dms".',
+  );
   checkArgs(command.args);
-  if (command.rateLimit) validateRateLimit(command.rateLimit);
-  if (
-    command.timeout !== undefined &&
-    (!Number.isFinite(command.timeout) || command.timeout < 0)
-  )
-    throw new TypeError(
-      "Command timeouts must be zero or positive milliseconds.",
-    );
-  if (
-    command.concurrency &&
-    (!Number.isInteger(command.concurrency.max) || command.concurrency.max < 1)
-  )
-    throw new TypeError("Command concurrency must be a positive integer.");
-  if (
-    typeof command.autoDefer === "object" &&
-    command.autoDefer.after !== undefined &&
-    (!Number.isFinite(command.autoDefer.after) || command.autoDefer.after < 0)
-  )
-    throw new TypeError("Command auto-defer delays must be zero or positive.");
+  checkNames(command.nameLocalizations, label);
+  checkTexts(command.descriptionLocalizations, label, "descriptions");
+  checkPath(path, type);
+  checkAliases(aliases, type);
+  checkRuntime(command);
 
-  if (!command.description.trim() || command.description.length > 100) {
-    throw new TypeError(
-      "Command descriptions must contain between 1 and 100 characters.",
-    );
-  }
-
-  if (type !== "message" && path.length > 3) {
-    throw new TypeError(
-      "Slash and hybrid command paths can contain at most three parts.",
-    );
-  }
-
-  if (type !== "message") {
-    for (const part of path) {
-      if (!/^[a-z0-9_-]{1,32}$/.test(part)) {
-        throw new TypeError(
-          `Slash command path part "${part}" must use 1-32 lowercase letters, numbers, hyphens, or underscores.`,
-        );
-      }
-    }
-  }
-
-  if (type === "slash" && aliases.length > 0) {
-    throw new TypeError(
-      "Aliases are only supported by message and hybrid commands.",
-    );
-  }
-
-  if (new Set(aliases).size !== aliases.length) {
-    throw new TypeError("A command cannot contain duplicate aliases.");
-  }
-
-  if (aliases.includes(path.join(" "))) {
-    throw new TypeError("A command alias cannot match its primary name.");
-  }
-
-  if (aliases.some((alias) => !alias)) {
-    throw new TypeError("Command aliases cannot be empty.");
-  }
-
-  if (!context || !["both", "guild", "dms"].includes(context)) {
-    throw new TypeError('Command context must be "both", "guild", or "dms".');
-  }
-
-  if (
-    (command.permissions?.length || command.botPermissions?.length) &&
-    context !== "guild"
-  ) {
-    throw new TypeError('Commands with permissions must use context: "guild".');
-  }
-
-  for (const guild of guilds) {
-    if (!/^\d{15,22}$/.test(guild))
-      throw new TypeError(`Command guild ID "${guild}" is invalid.`);
-  }
-  if (guilds.length && context !== "guild")
-    throw new TypeError('Guild-scoped commands must use context: "guild".');
-
-  for (const value of Object.values(command.nameLocalizations ?? {})) {
-    if (value !== null && !/^[\p{Ll}\p{Lm}\p{Lo}\p{N}_-]{1,32}$/u.test(value))
-      throw new TypeError(
-        "Localized command names must be valid slash command names.",
-      );
-  }
-
-  for (const value of Object.values(command.descriptionLocalizations ?? {})) {
-    if (value !== null && (!value.trim() || value.length > 100))
-      throw new TypeError(
-        "Localized command descriptions must contain 1-100 characters.",
-      );
-  }
+  ensure(
+    context === "guild" ||
+      !(command.permissions?.length || command.botPermissions?.length),
+    'Commands with permissions must use context: "guild".',
+  );
+  ensure(
+    context === "guild" || !guilds.length,
+    'Guild-scoped commands must use context: "guild".',
+  );
+  for (const guild of guilds)
+    ensure(isSnowflake(guild), `Command guild ID "${guild}" is invalid.`);
 }
 
-function tokenize(input: string): string[] {
-  const values: string[] = [];
-  let value = "";
-  let quote: "'" | '"' | undefined;
-  let escaped = false;
-  for (const character of input.trim()) {
-    if (escaped) {
-      value += character;
-      escaped = false;
-    } else if (character === "\\") escaped = true;
-    else if (quote) {
-      if (character === quote) quote = undefined;
-      else value += character;
-    } else if (character === "'" || character === '"') quote = character;
-    else if (/\s/.test(character)) {
-      if (value) {
-        values.push(value);
-        value = "";
-      }
-    } else value += character;
-  }
-  if (escaped) value += "\\";
-  if (value) values.push(value);
-  return values;
+function checkPath(path: readonly string[], type: CmdType): void {
+  if (type === "message") return;
+  ensure(
+    path.length <= maxSlashDepth,
+    "Slash and hybrid command paths can contain at most three parts.",
+  );
+  for (const part of path)
+    ensure(
+      commandName.test(part),
+      `Slash command path part "${part}" must use 1-32 lowercase letters, numbers, hyphens, or underscores.`,
+    );
+}
+
+function checkAliases(aliases: readonly string[], type: CmdType): void {
+  ensure(
+    type !== "slash" || !aliases.length,
+    "Aliases are only supported by message and hybrid commands.",
+  );
+  ensure(
+    new Set(aliases).size === aliases.length,
+    "A command cannot contain duplicate aliases.",
+  );
+  ensure(aliases.every(Boolean), "Command aliases cannot be empty.");
+}
+
+function checkRuntime(command: Cmd): void {
+  const { autoDefer, concurrency, rateLimit, timeout } = command;
+  if (rateLimit) validateRateLimit(rateLimit);
+  ensure(
+    isDelay(timeout),
+    "Command timeouts must be zero or positive milliseconds.",
+  );
+  ensure(
+    typeof autoDefer !== "object" || isDelay(autoDefer.after),
+    "Command auto-defer delays must be zero or positive.",
+  );
+  ensure(
+    !concurrency || (Number.isInteger(concurrency.max) && concurrency.max >= 1),
+    "Command concurrency must be a positive integer.",
+  );
+}
+
+function isDelay(value: number | undefined): boolean {
+  return value === undefined || (Number.isFinite(value) && value >= 0);
+}
+
+function ensure(valid: boolean, message: string): void {
+  if (!valid) throw new TypeError(message);
 }

@@ -1,29 +1,21 @@
-import chalk from "chalk";
-import type { Logger } from "./Logger.ts";
+import { styleText } from "node:util";
+import type { LogContext, Logger } from "./Logger.ts";
 
-const tag = `${chalk.white("[")}${chalk.magentaBright("KYRO")}${chalk.white("]")}`;
-let errors = 0;
+type Color = Parameters<typeof styleText>[0];
+
+const maxHistory = 50;
 const history: { message: string; time: number }[] = [];
+let errors = 0;
 
 const fallback: Logger = {
-  debug(message, context): void {
-    console.debug(`${tag} ${chalk.gray(message)}`, context ?? "");
-  },
-  info(message, context): void {
-    console.log(`${tag} ${chalk.white(message)}`, context ?? "");
-  },
-  warn(message, context): void {
-    console.warn(`${tag} ${chalk.yellow(message)}`, context ?? "");
-  },
-  error(message, cause, context): void {
-    errors += 1;
-    history.push({ message, time: Date.now() });
-    if (history.length > 50) history.shift();
-    const output = `${tag} ${chalk.red(message)}`;
-
-    if (cause !== undefined) console.error(output, cause, context ?? "");
-    else console.error(output, context ?? "");
-  },
+  debug: (message, context) =>
+    console.debug(...line("gray", message, undefined, context)),
+  info: (message, context) =>
+    console.log(...line("white", message, undefined, context)),
+  warn: (message, context) =>
+    console.warn(...line("yellow", message, undefined, context)),
+  error: (message, cause, context) =>
+    console.error(...line("red", message, cause, context)),
 };
 
 let active: Logger = fallback;
@@ -33,21 +25,23 @@ export function setLogger(logger?: Logger): void {
 }
 
 export const log = {
-  debug(message: string, context?: Record<string, unknown>): void {
+  debug(message: string, context?: LogContext): void {
     active.debug(message, context);
   },
-  info(message: string, context?: Record<string, unknown>): void {
+  info(message: string, context?: LogContext): void {
     active.info(message, context);
   },
-  warn(message: string, context?: Record<string, unknown>): void {
+  warn(message: string, context?: LogContext): void {
     active.warn(message, context);
   },
-  error(
-    message: string,
-    cause?: unknown,
-    context?: Record<string, unknown>,
-  ): void {
+  error(message: string, cause?: unknown, context?: LogContext): void {
+    log.count(message);
     active.error(message, cause, context);
+  },
+  count(message: string): void {
+    errors += 1;
+    history.push({ message, time: Date.now() });
+    if (history.length > maxHistory) history.shift();
   },
   get errors(): number {
     return errors;
@@ -56,3 +50,15 @@ export const log = {
     return history;
   },
 };
+
+function line(
+  color: Color,
+  message: string,
+  cause?: unknown,
+  context?: LogContext,
+): unknown[] {
+  const tag = `[${styleText("magentaBright", "KYRO")}]`;
+  return [`${tag} ${styleText(color, message)}`, cause, context].filter(
+    (value) => value !== undefined,
+  );
+}

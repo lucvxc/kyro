@@ -1,28 +1,37 @@
-import { ApplicationCommandOptionTypes, InteractionTypes } from "discordeno";
-import type {
-  DiscordInteraction as Interaction,
-  DiscordMessage as Message,
-  DiscordRuntime,
+import { InteractionTypes, type User } from "discordeno";
+import { chain } from "../core/Chain.ts";
+import {
+  runtimeStats,
+  type DiscordInteraction as Interaction,
+  type DiscordMessage as Message,
+  type DiscordRuntime,
 } from "../core/Discord.ts";
-
-import type { Entry } from "./Cmd.ts";
-import { Context, type Reply } from "./Context.ts";
-import { messageOptions } from "../ui/Message.ts";
-import type { Guard } from "./Guard.ts";
-import type { Registry } from "./Registry.ts";
-import { log } from "../core/Log.ts";
-import { AutocompleteContext } from "./Autocomplete.ts";
-import { UserError } from "./Errors.ts";
-import type { Middleware } from "./Middleware.ts";
-import type { AliasLookup, PrefixResolver } from "./RouterTypes.ts";
-import type { Services } from "../core/Services.ts";
-import type { WorkTracker } from "../core/Work.ts";
-import { FrameworkError, type FrameworkErrorHandler } from "../core/Errors.ts";
-import type { MessagePolicy } from "../ui/Message.ts";
+import {
+  FrameworkError,
+  report,
+  type FrameworkErrorDetails,
+  type FrameworkErrorHandler,
+} from "../core/Errors.ts";
 import {
   noInstrumentation,
   type Instrumentation,
 } from "../core/Instrumentation.ts";
+import { log } from "../core/Log.ts";
+import { scopeKey } from "../core/RateLimit.ts";
+import type { Services } from "../core/Services.ts";
+import type { WorkTracker } from "../core/Work.ts";
+import { userId } from "../guild/Lookup.ts";
+import { messageOptions, type MessagePolicy } from "../ui/Message.ts";
+import { AutocompleteContext } from "./Autocomplete.ts";
+import type { Entry } from "./Cmd.ts";
+import { Context, type ContextOptions, type Reply } from "./Context.ts";
+import { UserError } from "./Errors.ts";
+import type { Guard } from "./Guard.ts";
+import type { Middleware } from "./Middleware.ts";
+import { commandPath } from "./Path.ts";
+import type { Match, Registry } from "./Registry.ts";
+import type { AliasLookup, PrefixResolver } from "./RouterTypes.ts";
+import { Words } from "./Words.ts";
 
 export type ErrorHandler = (
   error: unknown,
@@ -41,6 +50,8 @@ export interface CommandReplies {
   ): Reply | Promise<Reply>;
 }
 
+export type AutoDefer = false | { after?: number; private?: boolean };
+
 export interface RouterOptions {
   runtime: DiscordRuntime;
   registry: Registry;
@@ -53,129 +64,62 @@ export interface RouterOptions {
   services: Services;
   work: WorkTracker;
   onFrameworkError?: FrameworkErrorHandler;
-  autoDefer?: false | { after?: number; private?: boolean };
+  autoDefer?: AutoDefer;
   timeout?: number;
   messagePolicy?: MessagePolicy;
   groupMiddleware?: Readonly<Record<string, readonly Middleware[]>>;
   instrumentation?: Instrumentation;
 }
 
+const defaultTimeout = 30_000;
+const defaultDefer = 2_000;
+
 export class Router {
-  readonly #runtime: DiscordRuntime;
-  readonly #registry: Registry;
-  readonly #prefix: string | PrefixResolver;
-  readonly #getAlias: AliasLookup | undefined;
-  readonly #guard: Guard;
-  readonly #onError: ErrorHandler;
-  readonly #middleware: readonly Middleware[];
-  readonly #replies: CommandReplies;
-  readonly #services: Services;
-  readonly #work: WorkTracker;
-  readonly #onFrameworkError?: FrameworkErrorHandler;
-  readonly #autoDefer: false | { after?: number; private?: boolean };
-  readonly #timeout: number;
-  readonly #messagePolicy: MessagePolicy;
-  readonly #groupMiddleware: Readonly<Record<string, readonly Middleware[]>>;
+  readonly #options: RouterOptions;
   readonly #concurrency = new Map<string, number>();
-  readonly #instrumentation: Instrumentation;
   #attached = false;
 
   public constructor(options: RouterOptions) {
-    this.#runtime = options.runtime;
-    this.#registry = options.registry;
-    this.#prefix = options.prefix;
-    this.#getAlias = options.getAlias;
-    this.#guard = options.guard;
-    this.#onError = options.onError ?? logError;
-    this.#middleware = options.middleware ?? [];
-    this.#replies = options.replies ?? {};
-    this.#services = options.services;
-    this.#work = options.work;
-    this.#onFrameworkError = options.onFrameworkError;
-    this.#autoDefer = options.autoDefer ?? false;
-    this.#timeout = options.timeout ?? 30_000;
-    this.#messagePolicy = options.messagePolicy ?? {};
-    this.#groupMiddleware = options.groupMiddleware ?? {};
-    this.#instrumentation = options.instrumentation ?? noInstrumentation;
+    this.#options = options;
   }
 
   public attach(): void {
     if (this.#attached) return;
-
-    this.#runtime.on("interactionCreate", this.#onInteraction);
-    this.#runtime.on("messageCreate", this.#onMessage);
+    this.#options.runtime.on("interactionCreate", this.#onInteraction);
+    this.#options.runtime.on("messageCreate", this.#onMessage);
     this.#attached = true;
   }
 
   public detach(): void {
     if (!this.#attached) return;
-
-    this.#runtime.off("interactionCreate", this.#onInteraction);
-    this.#runtime.off("messageCreate", this.#onMessage);
+    this.#options.runtime.off("interactionCreate", this.#onInteraction);
+    this.#options.runtime.off("messageCreate", this.#onMessage);
     this.#attached = false;
   }
 
   readonly #onInteraction = (interaction: Interaction): void => {
-    if (interaction.type === InteractionTypes.ApplicationCommandAutocomplete) {
-      void this.#autocomplete(interaction);
-      return;
-    }
-    if (interaction.type !== InteractionTypes.ApplicationCommand) return;
+    const isCommand = interaction.type === InteractionTypes.ApplicationCommand;
+    const isAutocomplete =
+      interaction.type === InteractionTypes.ApplicationCommandAutocomplete;
+    if (!isCommand && !isAutocomplete) return;
 
-    const path = getPath(interaction);
-    const command = this.#registry.get(path, "slash");
+    const { name } = commandPath(interaction.data);
+    const command = this.#options.registry.get(name, "slash");
     if (!command) return;
-
-    const signal = commandSignal(
-      this.#work.signal,
-      command.timeout ?? this.#timeout,
+    this.#track(() =>
+      isCommand
+        ? this.#run(
+            this.#context({ source: "slash", input: interaction, command }),
+          )
+        : this.#autocomplete(command, interaction),
     );
-    const ctx = new Context(
-      "slash",
-      interaction,
-      command,
-      [],
-      this.#registry.catalog,
-      "/",
-      this.#runtime.bot,
-      this.#services,
-      signal,
-      this.#messagePolicy,
-    );
-    void this.#work.run(() => this.#run(command, ctx)).catch(() => undefined);
   };
 
-  async #autocomplete(interaction: Interaction): Promise<void> {
-    const command = this.#registry.get(getPath(interaction), "slash");
-    if (!command?.autocomplete) return;
-    try {
-      const result = await command.autocomplete(
-        new AutocompleteContext(interaction, this.#services, this.#work.signal),
-      );
-      if (Array.isArray(result))
-        await interaction.respond({ choices: result.slice(0, 25) });
-      else if (!interaction.acknowledged)
-        await interaction.respond({ choices: [] });
-    } catch (error) {
-      await this.#report(
-        new FrameworkError({
-          phase: "autocomplete",
-          route: command.name,
-          cause: error,
-          userId: interaction.user.id,
-          guildId: interaction.guildId,
-          interactionId: interaction.id,
-        }),
-      );
-      if (!interaction.acknowledged)
-        await interaction.respond({ choices: [] }).catch(() => undefined);
-    }
-  }
-
   readonly #onMessage = (message: Message): void => {
-    void this.#message(message).catch((cause) =>
-      this.#report(
-        new FrameworkError({
+    if (message.author.bot || message.webhookId || !message.content) return;
+    this.#track(() =>
+      this.#message(message).catch((cause) =>
+        this.#report({
           phase: "command",
           route: "message-routing",
           cause,
@@ -186,244 +130,262 @@ export class Router {
     );
   };
 
-  async #message(message: Message): Promise<void> {
-    if (message.author.bot) return;
-    const input = message.content;
-    const available =
-      typeof this.#prefix === "function"
-        ? await this.#prefix(message)
-        : this.#prefix;
-    const prefixes = typeof available === "string" ? [available] : available;
-    const prefix = prefixes.find((value) => input.startsWith(value));
-    if (!prefix) return;
-    const body = input.slice(prefix.length).trim();
-    let match = this.#registry.match(body);
-    if (!match && this.#getAlias) {
-      const name = await this.#getAlias(message, body);
-      const command = name ? this.#registry.get(name, "message") : undefined;
-      if (command)
-        match = this.#registry.matchAs(
-          command,
-          body.split(/\s+/).slice(1).join(" "),
-        );
-    }
-    if (!match) {
-      const commands = this.#registry.subs(body);
-      if (commands.length < 2) return;
-      const reply = this.#replies.subcommands
-        ? await this.#replies.subcommands(body, commands, prefix, message)
-        : defaultSubs(commands, prefix);
-      await this.#runtime.bot.helpers.sendMessage(message.channelId, {
-        ...messageOptions(reply),
-        messageReference: { messageId: message.id, failIfNotExists: false },
+  async #autocomplete(command: Entry, interaction: Interaction): Promise<void> {
+    if (!command.autocomplete) return;
+    const { services, work } = this.#options;
+    const ctx = new AutocompleteContext(interaction, services, work.signal);
+    try {
+      const choices = await command.autocomplete(ctx);
+      if (!interaction.acknowledged) await ctx.respond(choices ?? []);
+    } catch (cause) {
+      await this.#report({
+        phase: "autocomplete",
+        route: command.name,
+        cause,
+        userId: interaction.user.id,
+        guildId: interaction.guildId,
+        interactionId: interaction.id,
       });
+      if (!interaction.acknowledged)
+        await ctx.respond([]).catch(() => undefined);
+    }
+  }
+
+  async #message(message: Message): Promise<void> {
+    const prefix = await this.#findPrefix(message);
+    if (!prefix) return;
+    const body = message.content.slice(prefix.length).trim();
+    if (!body) return;
+
+    const match =
+      this.#options.registry.match(body) ??
+      (await this.#findAlias(message, body));
+    if (!match) return this.#replySubcommands(message, body, prefix);
+
+    await this.#run(
+      this.#context({
+        source: "message",
+        input: message,
+        command: match.command,
+        words: match.words,
+        users: await this.#fetchUsers(message, match),
+        prefix,
+      }),
+    );
+  }
+
+  async #findPrefix(message: Message): Promise<string | undefined> {
+    const { prefix } = this.#options;
+    const available =
+      typeof prefix === "function" ? await prefix(message) : prefix;
+    return [available]
+      .flat()
+      .filter((value) => message.content.startsWith(value))
+      .sort((a, b) => b.length - a.length)[0];
+  }
+
+  async #findAlias(message: Message, body: string): Promise<Match | undefined> {
+    const name = await this.#options.getAlias?.(message, body);
+    const command = name && this.#options.registry.get(name, "message");
+    return command ? { command, words: new Words(body).skip(1) } : undefined;
+  }
+
+  async #fetchUsers(message: Message, match: Match): Promise<User[]> {
+    const args = Object.values(match.command.args ?? {});
+    if (!args.some((arg) => arg.type === "user")) return [];
+    const { bot } = this.#options.runtime;
+    const members =
+      message.guildId &&
+      runtimeStats(bot).guildObjects.get(message.guildId)?.members;
+    const known = new Set([
+      message.author.id,
+      ...(message.mentions ?? []).map((user) => user.id),
+    ]);
+    const ids = new Set(
+      match.words.values
+        .slice(0, args.length)
+        .map(userId)
+        .filter((id) => id !== undefined)
+        .filter((id) => !known.has(id) && !(members && members.has(id))),
+    );
+    const users = await Promise.all(
+      [...ids].map((id) => bot.helpers.getUser(id).catch(() => undefined)),
+    );
+    return users.filter((user) => user !== undefined) as User[];
+  }
+
+  async #replySubcommands(
+    message: Message,
+    body: string,
+    prefix: string,
+  ): Promise<void> {
+    const { registry, replies, runtime, messagePolicy } = this.#options;
+    const commands = registry.subs(body);
+    if (commands.length < 2) return;
+    const reply = replies?.subcommands
+      ? await replies.subcommands(body, commands, prefix, message)
+      : defaultSubs(commands, prefix);
+    await runtime.bot.helpers.sendMessage(message.channelId, {
+      ...messageOptions(reply, false, messagePolicy),
+      messageReference: { messageId: message.id, failIfNotExists: false },
+    });
+  }
+
+  #context(
+    options: Pick<
+      ContextOptions,
+      "source" | "input" | "command" | "words" | "users" | "prefix"
+    >,
+  ): Context {
+    const { registry, runtime, services, messagePolicy, work, timeout } =
+      this.#options;
+    return new Context({
+      ...options,
+      bot: runtime.bot,
+      commands: registry.catalog,
+      services,
+      messagePolicy,
+      signal: work.limit(options.command.timeout ?? timeout ?? defaultTimeout),
+    });
+  }
+
+  async #run(ctx: Context): Promise<void> {
+    const { command } = ctx;
+    const release = this.#reserve(ctx);
+    if (!release) {
+      await this.#replyError(
+        "That command is already busy. Try again shortly.",
+        ctx,
+      );
       return;
     }
 
-    const signal = commandSignal(
-      this.#work.signal,
-      match.command.timeout ?? this.#timeout,
-    );
-    const ctx = new Context(
-      "message",
-      message,
-      match.command,
-      match.args,
-      this.#registry.catalog,
-      prefix,
-      this.#runtime.bot,
-      this.#services,
-      signal,
-      this.#messagePolicy,
-    );
-    void this.#work
-      .run(() => this.#run(match.command, ctx))
-      .catch(() => undefined);
-  }
-
-  async #run(command: Entry, ctx: Context): Promise<void> {
-    const span = this.#instrumentation.start("kyro.command", {
+    const { instrumentation = noInstrumentation } = this.#options;
+    const span = instrumentation.start("kyro.command", {
       command: command.name,
       source: ctx.source,
       userId: ctx.author.id,
       guildId: ctx.guildId,
     });
+    const timer = this.#deferLater(ctx);
     let failure: unknown;
-    const concurrencyKey = concurrencyKeyFor(command, ctx);
-    if (concurrencyKey) {
-      const active = this.#concurrency.get(concurrencyKey) ?? 0;
-      if (active >= command.concurrency!.max) {
-        await ctx.reply(
-          await this.#error(
-            "That command is already busy. Try again shortly.",
-            ctx,
-          ),
-        );
-        span.end();
-        return;
-      }
-      this.#concurrency.set(concurrencyKey, active + 1);
-    }
-    const autoDefer = command.autoDefer ?? this.#autoDefer;
-    const timer =
-      ctx.interaction && autoDefer
-        ? setTimeout(
-            () => {
-              if (!ctx.interaction?.acknowledged)
-                void ctx
-                  .defer(typeof autoDefer === "object" && autoDefer.private)
-                  .catch(() => undefined);
-            },
-            typeof autoDefer === "object" ? (autoDefer.after ?? 2_000) : 2_000,
-          )
-        : undefined;
     try {
-      await runMiddleware(
-        [
-          ...this.#middleware,
-          ...(this.#groupMiddleware[command.category] ?? []),
-          ...(this.#groupMiddleware[command.path[0]!] ?? []),
-          ...(command.middleware ?? []),
-        ],
-        ctx,
-        () => this.#runCommand(command, ctx),
-      );
+      await chain(this.#middlewareFor(command), ctx, () => this.#execute(ctx));
     } catch (error) {
       failure = error;
-      if (error instanceof UserError) {
-        await ctx
-          .reply(await this.#error(error.message, ctx))
-          .catch(() => undefined);
-        return;
-      }
-
-      await Promise.resolve(this.#onError(error, ctx, command)).catch(
-        () => undefined,
-      );
-      await this.#report(
-        new FrameworkError({
-          phase: "command",
-          route: command.name,
-          cause: error,
-          userId: ctx.author.id,
-          guildId: ctx.guildId,
-          interactionId: ctx.interaction?.id,
-        }),
-      );
-      if (ctx.source === "slash" && !ctx.interaction?.acknowledged) {
-        await ctx
-          .reply(
-            await this.#error(
-              "Something went wrong while running that command.",
-              ctx,
-            ),
-          )
-          .catch(() => undefined);
-      }
+      await this.#handleError(error, ctx);
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      release();
       span.end(failure);
-      if (concurrencyKey) {
-        const active = (this.#concurrency.get(concurrencyKey) ?? 1) - 1;
-        if (active > 0) this.#concurrency.set(concurrencyKey, active);
-        else this.#concurrency.delete(concurrencyKey);
-      }
     }
   }
 
-  async #runCommand(command: Entry, ctx: Context): Promise<void> {
-    const blocked = await this.#guard.check(command, ctx);
+  async #execute(ctx: Context): Promise<void> {
+    const { guard, replies } = this.#options;
+    const blocked = await guard.check(ctx.command, ctx);
     if (blocked === null) return;
-    if (blocked) {
-      await ctx.reply(await this.#error(blocked, ctx));
-      return;
-    }
+    if (blocked) return this.#replyError(blocked, ctx);
 
     if (ctx.issue) {
-      await ctx.reply(
-        this.#replies.usage
-          ? await this.#replies.usage(
-              `\`${ctx.prefix}${ctx.command.syntax}\``,
-              ctx,
-            )
-          : `Usage: \`${ctx.prefix}${ctx.command.syntax}\``,
+      const usage = `\`${ctx.prefix}${ctx.command.syntax}\``;
+      return ctx.reply(
+        (await replies?.usage?.(usage, ctx)) ?? `Usage: ${usage}`,
       );
+    }
+    await ctx.command.run(ctx);
+  }
+
+  async #handleError(error: unknown, ctx: Context): Promise<void> {
+    const { onError } = this.#options;
+    if (error instanceof UserError) {
+      await this.#replyError(error.message, ctx).catch(() => undefined);
       return;
     }
 
-    await command.run(ctx);
-  }
-
-  async #error(message: string, ctx?: Context): Promise<Reply> {
-    return this.#replies.error ? this.#replies.error(message, ctx) : message;
-  }
-
-  async #report(error: FrameworkError): Promise<void> {
-    if (this.#onFrameworkError)
-      await Promise.resolve(this.#onFrameworkError(error)).catch(
-        () => undefined,
+    if (onError)
+      await (async () => onError(error, ctx, ctx.command))().catch((cause) =>
+        this.#reportCommand(cause, ctx),
       );
-    else log.error(error.message, error.cause);
+    if (!onError || this.#options.onFrameworkError)
+      await this.#reportCommand(error, ctx);
+    else log.count(`command "${ctx.command.name}" failed.`);
+    if (ctx.waiting)
+      await this.#replyError(
+        "Something went wrong while running that command.",
+        ctx,
+      ).catch(() => undefined);
   }
-}
 
-function concurrencyKeyFor(command: Entry, ctx: Context): string | undefined {
-  const policy = command.concurrency;
-  if (!policy) return undefined;
-  if (!Number.isInteger(policy.max) || policy.max < 1)
-    throw new TypeError(`Command "${command.name}" has invalid concurrency.`);
-  const scope = policy.scope ?? "global";
-  const subject =
-    scope === "user"
-      ? ctx.author.id
-      : scope === "guild"
-        ? (ctx.guildId ?? "dm")
-        : scope === "channel"
-          ? ctx.channelId
-          : "global";
-  return `${command.name}:${scope}:${subject}`;
-}
-
-function commandSignal(parent: AbortSignal, timeout: number): AbortSignal {
-  return timeout > 0
-    ? AbortSignal.any([parent, AbortSignal.timeout(timeout)])
-    : parent;
-}
-
-async function runMiddleware(
-  middleware: readonly Middleware[],
-  ctx: Context,
-  run: () => void | Promise<void>,
-  index = 0,
-): Promise<void> {
-  const current = middleware[index];
-  if (!current) {
-    await run();
-    return;
+  #middlewareFor(command: Entry): readonly Middleware[] {
+    const { middleware = [], groupMiddleware = {} } = this.#options;
+    const groups = new Set([command.category, command.path[0]!]);
+    return [
+      ...middleware,
+      ...[...groups].flatMap((group) => groupMiddleware[group] ?? []),
+      ...(command.middleware ?? []),
+    ];
   }
-  await current(ctx, () => runMiddleware(middleware, ctx, run, index + 1));
-}
 
-function getPath(interaction: Interaction): string {
-  const names = [interaction.data?.name];
-  let options = interaction.data?.options;
-  while (
-    options?.[0] &&
-    (options[0].type === ApplicationCommandOptionTypes.SubCommand ||
-      options[0].type === ApplicationCommandOptionTypes.SubCommandGroup)
-  ) {
-    names.push(options[0].name);
-    options = options[0].options;
+  #deferLater(ctx: Context): ReturnType<typeof setTimeout> | undefined {
+    const autoDefer = ctx.command.autoDefer ?? this.#options.autoDefer;
+    if (!ctx.interaction || !autoDefer) return undefined;
+    const options = typeof autoDefer === "object" ? autoDefer : {};
+    return setTimeout(() => {
+      if (!ctx.interaction?.acknowledged)
+        void ctx.defer(options.private).catch(() => undefined);
+    }, options.after ?? defaultDefer);
   }
-  return names.filter((name): name is string => Boolean(name)).join(" ");
-}
 
-function logError(error: unknown, _ctx: Context, command: Entry): void {
-  log.error(`Command "${command.name}" failed.`, error);
+  #reserve(ctx: Context): (() => void) | undefined {
+    const { concurrency, name } = ctx.command;
+    if (!concurrency) return () => undefined;
+    const key = scopeKey(name, concurrency.scope ?? "global", {
+      userId: ctx.author.id,
+      guildId: ctx.guildId,
+      channelId: ctx.input.channelId,
+    });
+    const active = this.#concurrency.get(key) ?? 0;
+    if (active >= concurrency.max) return undefined;
+    this.#concurrency.set(key, active + 1);
+    return () => {
+      const remaining = this.#concurrency.get(key)! - 1;
+      if (remaining) this.#concurrency.set(key, remaining);
+      else this.#concurrency.delete(key);
+    };
+  }
+
+  async #replyError(message: string, ctx: Context): Promise<void> {
+    const { replies } = this.#options;
+    await ctx.reply((await replies?.error?.(message, ctx)) ?? message);
+  }
+
+  #reportCommand(cause: unknown, ctx: Context): Promise<void> {
+    return this.#report({
+      phase: "command",
+      route: ctx.command.name,
+      cause,
+      userId: ctx.author.id,
+      guildId: ctx.guildId,
+      interactionId: ctx.interaction?.id,
+    });
+  }
+
+  #report(details: FrameworkErrorDetails): Promise<void> {
+    return report(new FrameworkError(details), this.#options.onFrameworkError);
+  }
+
+  #track(work: () => Promise<void>): void {
+    if (this.#options.work.accepting)
+      void this.#options.work
+        .run(work)
+        .catch((cause) => this.#report({ phase: "runtime", cause }));
+  }
 }
 
 function defaultSubs(commands: readonly Entry[], prefix: string): string {
   return commands
     .map((command) => `**${prefix}${command.syntax}**\n${command.description}`)
-    .join("\n\n");
+    .join("\n\n")
+    .slice(0, 2_000);
 }

@@ -16,17 +16,15 @@ if (command === "validate") {
   compileSlash(registry.values());
   console.info(`Valid: ${registry.size} commands in ${directory}`);
 } else if (command === "commands" && ["diff", "sync"].includes(args[0] ?? "")) {
-  const operation = args[0]!;
-  const modulePath = resolve(args[1] ?? "src/kyro.ts");
-  const loaded = (await import(pathToFileURL(modulePath).href)) as {
-    default?: Kyro;
-  };
-  if (!loaded.default)
-    throw new Error(`${modulePath} must default-export a Kyro instance.`);
-  if (operation === "diff") console.table(await loaded.default.commandDiff());
-  else {
-    await loaded.default.syncCommands();
-    console.info("Application commands synchronized.");
+  const kyro = await loadKyro(resolve(args[1] ?? "src/kyro.ts"));
+  try {
+    if (args[0] === "diff") console.table(await kyro.commandDiff());
+    else {
+      await kyro.syncCommands();
+      console.info("Application commands synchronized.");
+    }
+  } finally {
+    await kyro.stop();
   }
 } else if (command === "generate") {
   const kind = args[0];
@@ -39,6 +37,15 @@ if (command === "validate") {
   await writeFile(file, template(kind, name), { flag: "wx" });
   console.info(`Created ${file}`);
 } else usage();
+
+async function loadKyro(path: string): Promise<Kyro> {
+  const module = (await import(pathToFileURL(path).href)) as {
+    default?: Kyro;
+  };
+  if (!module.default)
+    throw new Error(`${path} must default-export a Kyro instance.`);
+  return module.default;
+}
 
 function usage(): never {
   console.info("kyro validate [commands-directory]");
