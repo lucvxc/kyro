@@ -158,7 +158,12 @@ export class Kyro {
   };
 
   readonly #shutdown = (): void => {
-    void this.stop().catch((error) => log.error("Shutdown failed.", error));
+    void this.stop()
+      .catch((error) => {
+        process.exitCode = 1;
+        log.error("Shutdown failed.", error);
+      })
+      .finally(() => process.exit());
   };
 
   public constructor(options: Options) {

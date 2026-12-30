@@ -728,7 +728,7 @@ Startup order:
 
 `await bot.reload()` reads every command, event, and component file first, then swaps them in, restarts plugins, synchronizes commands, and invokes `afterReload`. Commands added with `bot.command()` stay registered. If a file is broken, the old definitions keep running and the error is thrown. The bot must already be ready.
 
-`await bot.stop()` runs shutdown once, detaches routing, unloads plugins, closes the database, disposes services, and invokes stop hooks. `SIGINT` and `SIGTERM` use the same graceful path unless `handleSignals` is `false`. An instance starts and stops once; create a new `Kyro` to connect again.
+`await bot.stop()` runs shutdown once, detaches routing, unloads plugins, closes the database, disposes services, and invokes stop hooks. `SIGINT` and `SIGTERM` use the same graceful path and then exit the process, unless `handleSignals` is `false`. An instance starts and stops once; create a new `Kyro` to connect again.
 
 ## Direct Discordeno access
 

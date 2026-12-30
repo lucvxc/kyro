@@ -151,6 +151,12 @@ export class DiscordRuntime {
   public async stop(): Promise<void> {
     this.#ready = false;
     await this.bot.shutdown();
+    const { queues } = this.bot.rest;
+    for (const queue of queues.values()) {
+      clearTimeout(queue.timeoutId);
+      clearTimeout(queue.deleteQueueTimeout);
+    }
+    queues.clear();
   }
 
   #handler(name: DiscordEvent): Listener | undefined {
